@@ -123,10 +123,10 @@ impl DBSPAsyncHandle {
         Ok(())
     }
 
-    fn kill_async(&mut self) {
+    async fn kill_on_error(&mut self) {
         self.command_sender = None;
         if let Some(registration) = self.registration.take() {
-            registration.kill_async();
+            registration.kill_on_error().await;
         }
     }
 
@@ -169,7 +169,7 @@ impl DBSPAsyncHandle {
             .is_err()
         {
             let error = self.channel_error();
-            self.kill_async();
+            self.kill_on_error().await;
             return Err(error);
         }
         registration.wake();
@@ -189,19 +189,19 @@ impl DBSPAsyncHandle {
 
         if self.panicked() {
             let error = self.channel_error();
-            self.kill_async();
+            self.kill_on_error().await;
             return Err(error);
         }
 
         match reply {
             Some(Ok(Ok(response))) => Ok(response),
             Some(Ok(Err(error))) => {
-                self.kill_async();
+                self.kill_on_error().await;
                 Err(error)
             }
             Some(Err(_)) | None => {
                 let error = self.channel_error();
-                self.kill_async();
+                self.kill_on_error().await;
                 Err(error)
             }
         }

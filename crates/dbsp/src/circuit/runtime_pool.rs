@@ -171,6 +171,7 @@ struct PoolInner {
     senders: Vec<Sender<Message>>,
     shutdown: ShutdownSignal,
     loads: Arc<Mutex<Vec<usize>>>,
+    circuits: Mutex<HashMap<u64, Runtime>>,
     next_id: AtomicU64,
     counters: Arc<Counters>,
 }
@@ -201,6 +202,18 @@ impl PoolInner {
         } else {
             handle.join()
         };
+        let remaining: Vec<Runtime> = self
+            .circuits
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, runtime)| runtime)
+            .collect();
+        for runtime in remaining {
+            runtime.stop();
+            runtime.unpark_aux_threads();
+            runtime.finish_pooled_cleanup();
+        }
         if joined.is_err() {
             return Err(Error::Runtime(RuntimeError::WorkerPanic {
                 panic_info: self.runtime.collect_panic_info(),
@@ -212,10 +225,19 @@ impl PoolInner {
 
 impl Drop for PoolInner {
     fn drop(&mut self) {
-        assert!(
-            !self.on_pool_thread(),
-            "cannot drop RuntimePool from its own worker"
-        );
+        if self.on_pool_thread() {
+            // Avoid aborting with a double panic if this worker is already
+            // unwinding (e.g., after `Registration::kill` panicked here and
+            // callers dropped the remaining pool handles).
+            if std::thread::panicking() {
+                if let Some(handle) = self.handle.get_mut().unwrap().take() {
+                    handle.kill_async();
+                    self.shutdown.notify();
+                }
+                return;
+            }
+            panic!("cannot drop RuntimePool from its own worker");
+        }
         let _ = self.shutdown();
     }
 }
@@ -289,6 +311,7 @@ impl RuntimePool {
             senders,
             shutdown,
             loads,
+            circuits: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             counters,
         })))
@@ -414,10 +437,12 @@ impl RuntimePool {
                 }
             }
         });
+        self.0.circuits.lock().unwrap().insert(id, runtime.clone());
         if self.0.senders[worker]
             .send(Message::Create(id, build))
             .is_err()
         {
+            self.0.circuits.lock().unwrap().remove(&id);
             return Err(terminated());
         }
         let registration = Registration {
@@ -448,13 +473,15 @@ impl RuntimePool {
         let (io, fingerprint) = match init_result {
             Some(Ok(result)) => result,
             Some(Err(error)) => {
-                return Err(if self.panicked() {
-                    Error::Runtime(RuntimeError::WorkerPanic {
+                if self.panicked() {
+                    return Err(Error::Runtime(RuntimeError::WorkerPanic {
                         panic_info: self.panic_info(),
-                    })
-                } else {
-                    error
-                });
+                    }));
+                }
+                if !self.0.runtime.kill_requested() {
+                    registration.kill();
+                }
+                return Err(error);
             }
             None => {
                 return Err(if self.panicked() {
@@ -548,17 +575,11 @@ impl Registration {
     pub(super) fn panicked(&self) -> bool {
         self.pool.panicked()
     }
-    pub(super) fn kill_async(self) {
-        self.runtime.stop();
-        self.runtime.unpark_aux_threads();
-        self.wake();
-    }
     pub(super) fn kill(self) {
         assert!(
             !self.on_pool_thread(),
             "cannot kill or drop a pooled circuit from its own pool worker"
         );
-        self.runtime.set_caller_waits_cleanup();
         self.runtime.stop();
         self.runtime.unpark_aux_threads();
         let (sender, receiver) = bounded(1);
@@ -568,7 +589,25 @@ impl Registration {
         {
             let _ = receiver.recv();
         }
+        self.pool.0.circuits.lock().unwrap().remove(&self.id);
         self.runtime.finish_pooled_cleanup();
+    }
+    /// Tear down the circuit after an async command error. When the pool is
+    /// already stopping or panicked, detaches immediately so
+    /// `PoolInner::shutdown` finishes cleanup without waiting on a busy worker;
+    /// otherwise runs [`Self::kill`] off any Tokio executor thread.
+    pub(super) async fn kill_on_error(self) {
+        if self.panicked() || self.pool.0.runtime.kill_requested() {
+            self.runtime.stop();
+            self.runtime.unpark_aux_threads();
+            self.wake();
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = handle.spawn_blocking(move || self.kill()).await;
+        } else {
+            self.kill();
+        }
     }
 }
 
@@ -609,13 +648,6 @@ impl Drop for Entry {
         self.runtime.unpark_aux_threads();
         // A panic during evaluation may leave clock-end invariants unsatisfied.
         let _ = catch_unwind(AssertUnwindSafe(|| drop(self.circuit.take())));
-        // Never block a foreground pool worker on background merger or aux
-        // thread teardown. Callers outside the pool wait synchronously in
-        // `Registration::kill`; error and shutdown teardowns finish cleanup
-        // off the worker thread.
-        if !self.runtime.caller_waits_cleanup() {
-            self.runtime.finish_pooled_cleanup_async();
-        }
     }
 }
 

@@ -449,14 +449,10 @@ struct PooledState {
     worker: usize,
     merger_tasks: Mutex<usize>,
     mergers_done: std::sync::Condvar,
-    /// Serializes `join_aux_threads` so a synchronous `join()` waits if an
-    /// asynchronous cleanup task has already drained `aux_threads` and is
-    /// still joining them.
+    /// Serializes `join_aux_threads` so `Registration::kill` and
+    /// `PoolInner::shutdown` both wait if the other has already drained
+    /// `aux_threads` and is still joining them.
     aux_join_lock: Mutex<()>,
-    /// Set by a non-pool caller before stopping a pooled circuit so
-    /// `Entry::drop` skips spawning asynchronous cleanup and lets `join()`
-    /// complete teardown synchronously.
-    caller_waits_cleanup: AtomicBool,
 }
 
 /// Role this runtime plays with respect to a [RuntimePool].
@@ -907,7 +903,6 @@ impl RuntimeInner {
                     merger_tasks: Mutex::new(0),
                     mergers_done: std::sync::Condvar::new(),
                     aux_join_lock: Mutex::new(()),
-                    caller_waits_cleanup: AtomicBool::new(false),
                 })),
             ),
             PoolInit::Root { .. } => (KillSignal::default(), PoolRole::Root),
@@ -1462,60 +1457,12 @@ impl Runtime {
         }
     }
 
-    pub(super) fn set_caller_waits_cleanup(&self) {
-        if let Some(pooled) = self.inner().pooled() {
-            pooled.caller_waits_cleanup.store(true, Ordering::Release);
-        }
-    }
-
-    pub(super) fn caller_waits_cleanup(&self) -> bool {
-        self.inner()
-            .pooled()
-            .is_some_and(|pooled| pooled.caller_waits_cleanup.load(Ordering::Acquire))
-    }
-
     /// Completes pooled circuit cleanup synchronously: joins auxiliary threads,
     /// waits for in-flight merger tasks to exit, and clears the local store.
     pub(super) fn finish_pooled_cleanup(&self) {
         self.inner().join_aux_threads();
         self.wait_for_mergers();
         self.local_store().clear();
-    }
-
-    /// Completes pooled circuit cleanup without blocking a foreground worker
-    /// thread. If no merger tasks or auxiliary threads remain, clears the local
-    /// store immediately; otherwise runs [`Self::finish_pooled_cleanup`] on a
-    /// blocking task of the shared merger runtime.
-    pub(super) fn finish_pooled_cleanup_async(&self) {
-        let has_mergers = self
-            .inner()
-            .pooled()
-            .is_some_and(|pooled| *pooled.merger_tasks.lock().unwrap() != 0);
-        let has_aux = !self.inner().aux_threads.lock().unwrap().is_empty();
-        if !has_mergers && !has_aux {
-            self.local_store().clear();
-            return;
-        }
-        let runtime = self.clone();
-        let owner = self
-            .inner()
-            .pooled()
-            .map(|pooled| &pooled.parent)
-            .unwrap_or(self);
-        let handle = owner
-            .inner()
-            .tokio_merger_runtime
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|rt| rt.handle().clone());
-        if let Some(handle) = handle {
-            let _ = handle.spawn_blocking(move || runtime.finish_pooled_cleanup());
-        } else {
-            let _ = std::thread::Builder::new()
-                .name("dbsp-pool-cleanup".into())
-                .spawn(move || runtime.finish_pooled_cleanup());
-        }
     }
 
     pub(super) fn enter_foreground(

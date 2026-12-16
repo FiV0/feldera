@@ -539,6 +539,7 @@ fn dropping_a_peer_from_a_pool_worker_panics() {
         err,
         dbsp::Error::Runtime(dbsp::RuntimeError::WorkerPanic { .. })
     ));
+    pool.shutdown().unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -906,5 +907,61 @@ fn pooled_kill_and_drop_wait_for_slow_aux_thread_and_release_storage_lock() {
         drop(lock);
     }
 
+    pool.shutdown().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pooled_fatal_command_error_joins_aux_thread_and_releases_storage_lock() {
+    use crossbeam::sync::Parker;
+    use dbsp::storage::dirlock::LockedDirectory;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("fatal-error");
+    std::fs::create_dir_all(&path).unwrap();
+    let pool = pool(1);
+
+    let (mut query, (input, _)) = pooled_circuit(
+        &pool,
+        CircuitConfig::with_workers(1).with_storage(Some(storage(&path))),
+    );
+    input.push(1, 1);
+    query.transaction().await.unwrap();
+
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_clone = exited.clone();
+    let (started_tx, started_rx) = crossbeam::channel::bounded(1);
+    query
+        .runtime()
+        .spawn_aux_thread("pooled-fatal-aux", Parker::new(), move |parker| {
+            let _ = started_tx.send(());
+            while !Runtime::kill_in_progress() {
+                parker.park();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            exited_clone.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    // Stepping outside a transaction is a fatal command error and must finish
+    // pooled cleanup (joining aux threads and releasing the storage lock) before
+    // returning, even before `query` is dropped.
+    assert!(matches!(
+        query.step().await,
+        Err(dbsp::Error::Scheduler(
+            dbsp::SchedulerError::StepWithoutTransaction
+        ))
+    ));
+    assert!(
+        exited.load(Ordering::SeqCst),
+        "pooled fatal error returned before aux thread exited"
+    );
+    assert_eq!(pool.stats().registered_circuits, 0);
+    let lock = LockedDirectory::new_blocking(&path, Duration::ZERO)
+        .expect("storage directory lock was still held after fatal command error");
+    drop(lock);
+
+    drop(query);
     pool.shutdown().unwrap();
 }
