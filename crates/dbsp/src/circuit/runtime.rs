@@ -1208,15 +1208,34 @@ impl Runtime {
         Self::run_inner(config.into(), PoolInit::Standalone, circuit)
     }
 
+    /// Creates the root runtime of a [`RuntimePool`], runs `worker_main` once in
+    /// each of its worker threads, and returns a handle to the runtime.
+    ///
+    /// `worker_main` is the body of a worker thread: the thread exits when it
+    /// returns.  It does not build a circuit up front, as the closure passed to
+    /// [`Runtime::run`] usually does.  Instead, it loops until the pool shuts
+    /// down, receiving requests to create, step, and remove circuits.  Its
+    /// [`Parker`] argument is the one that the runtime unparks to wake up the
+    /// thread when terminating the pool.
+    ///
+    /// Each hosted circuit has its own runtime, created with
+    /// [`Runtime::for_pool`], and shares the root runtime's worker and merger
+    /// threads, buffer caches, slab allocators, and RSS monitor.
+    ///
+    /// The number of worker threads comes from the layout in `config`.
+    /// `cache_mib` is the total buffer cache size in MiB, shared by all workers
+    /// in the pool.  It takes the place of the cache size in the storage options.
+    ///
+    /// [`RuntimePool`]: super::runtime_pool::RuntimePool
     pub(super) fn run_pool<F>(
         config: CircuitConfig,
         cache_mib: usize,
-        circuit: F,
+        worker_main: F,
     ) -> Result<RuntimeHandle, DbspError>
     where
         F: FnOnce(Parker) + Clone + Send + 'static,
     {
-        Self::run_inner(config, PoolInit::Root { cache_mib }, circuit)
+        Self::run_inner(config, PoolInit::Root { cache_mib }, worker_main)
     }
 
     fn run_inner<F>(
