@@ -421,8 +421,6 @@ impl RuntimePool {
                         commands: receiver,
                         transaction: None,
                         queued: None,
-                        stepped: false,
-                        record_execution: false,
                         execution_nanos: entry_execution_nanos,
                     };
                     if initialized.send(Ok((io, fingerprint))).is_ok() {
@@ -635,8 +633,6 @@ struct Entry {
     commands: Receiver<PoolRequest>,
     transaction: Option<ReplySender>,
     queued: Option<Instant>,
-    stepped: bool,
-    record_execution: bool,
     execution_nanos: Arc<AtomicU64>,
 }
 
@@ -664,6 +660,13 @@ enum TurnResult {
     Remove,
 }
 
+struct TurnOutcome {
+    next: TurnResult,
+    reply: Option<PendingReply>,
+    stepped: bool,
+    record_execution: bool,
+}
+
 impl Entry {
     fn next_turn(&self) -> TurnResult {
         if self.commands.is_empty() {
@@ -673,73 +676,76 @@ impl Entry {
         }
     }
 
-    fn turn(&mut self) -> (TurnResult, Option<PendingReply>) {
-        self.stepped = false;
-        self.record_execution = false;
+    fn turn(&mut self) -> TurnOutcome {
         let circuit = self.circuit.as_mut().unwrap();
         if self.transaction.is_some() {
-            self.record_execution = true;
-            match circuit.step() {
+            let (next, reply, stepped) = match circuit.step() {
                 Ok(()) => {
-                    self.stepped = true;
                     if self.runtime.kill_requested() {
                         self.transaction = None;
-                        return (TurnResult::Remove, None);
+                        (TurnResult::Remove, None, true)
+                    } else if !circuit.is_commit_complete() {
+                        (TurnResult::Continue, None, true)
+                    } else {
+                        let reply = (self.transaction.take().unwrap(), Ok(PoolResponse::Unit));
+                        (self.next_turn(), Some(reply), true)
                     }
-                    if !circuit.is_commit_complete() {
-                        return (TurnResult::Continue, None);
-                    }
-                    let reply = (self.transaction.take().unwrap(), Ok(PoolResponse::Unit));
-                    return (self.next_turn(), Some(reply));
                 }
                 Err(error) => {
                     let reply = (self.transaction.take().unwrap(), Err(error));
-                    return (TurnResult::Remove, Some(reply));
+                    (TurnResult::Remove, Some(reply), false)
                 }
-            }
+            };
+            return TurnOutcome {
+                next,
+                reply,
+                stepped,
+                record_execution: true,
+            };
         }
         let Ok((command, reply)) = self.commands.try_recv() else {
-            return (TurnResult::Idle, None);
+            return TurnOutcome {
+                next: TurnResult::Idle,
+                reply: None,
+                stepped: false,
+                record_execution: false,
+            };
         };
+        let mut stepped = false;
+        let record_execution = matches!(
+            command,
+            PoolCommand::Transaction
+                | PoolCommand::StartTransaction
+                | PoolCommand::CommitTransaction
+                | PoolCommand::Step
+        );
         let result = match command {
-            PoolCommand::Transaction => {
-                self.record_execution = true;
-                circuit
-                    .start_transaction()
-                    .and_then(|()| circuit.start_commit_transaction())
-                    .and_then(|()| {
-                        if !circuit.is_commit_complete() {
-                            circuit.step()?;
-                            self.stepped = true;
-                        }
-                        Ok(())
-                    })
-                    .map(|()| {
-                        if !circuit.is_commit_complete() {
-                            return None;
-                        }
-                        Some(PoolResponse::Unit)
-                    })
-            }
-            PoolCommand::StartTransaction => {
-                self.record_execution = true;
-                circuit
-                    .start_transaction()
-                    .map(|()| Some(PoolResponse::Unit))
-            }
-            PoolCommand::CommitTransaction => {
-                self.record_execution = true;
-                circuit
-                    .start_commit_transaction()
-                    .map(|()| Some(PoolResponse::Unit))
-            }
-            PoolCommand::Step => {
-                self.record_execution = true;
-                circuit.step().map(|()| {
-                    self.stepped = true;
-                    Some(PoolResponse::CommitComplete(circuit.is_commit_complete()))
+            PoolCommand::Transaction => circuit
+                .start_transaction()
+                .and_then(|()| circuit.start_commit_transaction())
+                .and_then(|()| {
+                    if !circuit.is_commit_complete() {
+                        circuit.step()?;
+                        stepped = true;
+                    }
+                    Ok(())
                 })
-            }
+                .map(|()| {
+                    if !circuit.is_commit_complete() {
+                        return None;
+                    }
+                    Some(PoolResponse::Unit)
+                }),
+            PoolCommand::StartTransaction => circuit
+                .start_transaction()
+                .map(|()| Some(PoolResponse::Unit)),
+            PoolCommand::CommitTransaction => circuit
+                .start_commit_transaction()
+                .map(|()| Some(PoolResponse::Unit)),
+            PoolCommand::Step => circuit.step().map(|()| {
+                stepped = true;
+                Some(PoolResponse::CommitComplete(circuit.is_commit_complete()))
+            }),
             PoolCommand::CommitProgress => Ok(Some(PoolResponse::CommitProgress(
                 circuit.commit_progress(),
             ))),
@@ -748,11 +754,9 @@ impl Entry {
                 Ok(Some(PoolResponse::Unit))
             }
             PoolCommand::RetrieveGraph => Ok(Some(PoolResponse::Graph(self.profiler.dump_graph()))),
-            PoolCommand::RetrieveProfile => Ok(Some(PoolResponse::Profile(
-                self.profiler.profile(Duration::from_nanos(
-                    self.execution_nanos.load(Ordering::Relaxed),
-                )),
-            ))),
+            PoolCommand::RetrieveProfile => Ok(Some(PoolResponse::Profile(self.profiler.profile(
+                Duration::from_nanos(self.execution_nanos.load(Ordering::Relaxed)),
+            )))),
             PoolCommand::GetLir => Ok(Some(PoolResponse::Lir(circuit.lir()))),
             PoolCommand::SetAutoRebalance(enable) => circuit
                 .set_auto_rebalance(enable)
@@ -769,16 +773,71 @@ impl Entry {
                 circuit.is_compaction_complete(),
             ))),
         };
-        if self.runtime.kill_requested() {
-            return (TurnResult::Remove, None);
-        }
-        match result {
-            Ok(None) => {
-                self.transaction = Some(reply);
-                (TurnResult::Continue, None)
+        let (next, reply) = if self.runtime.kill_requested() {
+            (TurnResult::Remove, None)
+        } else {
+            match result {
+                Ok(None) => {
+                    self.transaction = Some(reply);
+                    (TurnResult::Continue, None)
+                }
+                Ok(Some(response)) => (self.next_turn(), Some((reply, Ok(response)))),
+                Err(error) => (TurnResult::Remove, Some((reply, Err(error)))),
             }
-            Ok(Some(response)) => (self.next_turn(), Some((reply, Ok(response)))),
-            Err(error) => (TurnResult::Remove, Some((reply, Err(error)))),
+        };
+        TurnOutcome {
+            next,
+            reply,
+            stepped,
+            record_execution,
+        }
+    }
+}
+
+const MAX_DRAIN_PER_TURN: usize = 64;
+
+/// Handle one worker channel message. Returns `true` for control messages
+/// (`Create`/`Remove`) that may do substantial work compared to `Wake`.
+fn handle_message(
+    message: Message,
+    local_tokio: &Rc<tokio::runtime::Runtime>,
+    entries: &mut HashMap<u64, Entry>,
+    ready: &mut VecDeque<u64>,
+) -> bool {
+    match message {
+        Message::Create(id, build) => {
+            match catch_unwind(AssertUnwindSafe(|| build(local_tokio))) {
+                Ok(Some(entry)) => {
+                    entries.insert(id, entry);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    Runtime::runtime().unwrap().stop();
+                }
+            }
+            true
+        }
+        Message::Wake(id) => {
+            if let Some(entry) = entries.get_mut(&id) {
+                if entry.runtime.kill_requested() {
+                    entries.remove(&id);
+                } else if entry.queued.is_none() {
+                    entry.queued = Some(Instant::now());
+                    ready.push_back(id);
+                }
+            }
+            false
+        }
+        Message::Remove(id, ack) => {
+            entries.remove(&id);
+            if let Some(ack) = ack {
+                let _ = ack.send(());
+            }
+            true
+        }
+        Message::Shutdown => {
+            Runtime::runtime().unwrap().stop();
+            false
         }
     }
 }
@@ -788,58 +847,30 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
         .expect("failed to create local Tokio runtime for pool worker");
     let mut entries: HashMap<u64, Entry> = HashMap::new();
     let mut ready = VecDeque::new();
-    while !Runtime::kill_in_progress() {
-        // Process up to 64 wake messages and at most one Create/Remove control
-        // message per iteration so control operations cannot starve steps.
-        let mut control_handled = false;
-        for index in 0..64 {
-            let message = if ready.is_empty() && index == 0 {
-                receiver.recv().ok()
-            } else {
-                receiver.try_recv().ok()
-            };
-            let Some(message) = message else {
+    'worker: while !Runtime::kill_in_progress() {
+        if ready.is_empty() {
+            let Ok(message) = receiver.recv() else {
                 break;
             };
-            match message {
-                Message::Create(id, build) => {
-                    if Runtime::kill_in_progress() {
-                        break;
-                    }
-                    if let Ok(Some(entry)) = catch_unwind(AssertUnwindSafe(|| build(&local_tokio)))
-                    {
-                        entries.insert(id, entry);
-                    }
-                    control_handled = true;
-                }
-                Message::Wake(id) => {
-                    if let Some(entry) = entries.get_mut(&id) {
-                        if entry.runtime.kill_requested() {
-                            entries.remove(&id);
-                        } else if entry.queued.is_none() {
-                            entry.queued = Some(Instant::now());
-                            ready.push_back(id);
-                        }
-                    }
-                }
-                Message::Remove(id, ack) => {
-                    entries.remove(&id);
-                    if let Some(ack) = ack {
-                        let _ = ack.send(());
-                    }
-                    control_handled = true;
-                }
-                Message::Shutdown => {
-                    Runtime::runtime().unwrap().stop();
-                    break;
-                }
-            }
-            if control_handled && !ready.is_empty() {
+            handle_message(message, &local_tokio, &mut entries, &mut ready);
+            if Runtime::kill_in_progress() {
                 break;
             }
         }
-        if Runtime::kill_in_progress() {
-            break;
+        // Drain up to MAX_DRAIN_PER_TURN queued messages so newly woken circuits
+        // enter the round-robin queue promptly, stopping after a Create/Remove
+        // once work is ready so control bursts cannot starve steps.
+        for _ in 0..MAX_DRAIN_PER_TURN {
+            let Ok(message) = receiver.try_recv() else {
+                break;
+            };
+            let is_control = handle_message(message, &local_tokio, &mut entries, &mut ready);
+            if Runtime::kill_in_progress() {
+                break 'worker;
+            }
+            if is_control && !ready.is_empty() {
+                break;
+            }
         }
         if let Some(id) = ready.pop_front()
             && let Some(entry) = entries.get_mut(&id)
@@ -849,35 +880,34 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
                     .queue_nanos
                     .fetch_add(queued.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            let (result, elapsed, stepped, record_execution) = {
+            let (result, elapsed) = {
                 let runtime_idle = entry.circuit.as_ref().map(|c| c.runtime_idle());
                 let _guard = entry.runtime.enter_foreground(runtime_idle);
                 let start = Instant::now();
                 let result = catch_unwind(AssertUnwindSafe(|| entry.turn()));
-                let elapsed = start.elapsed();
-                (result, elapsed, entry.stepped, entry.record_execution)
+                (result, start.elapsed())
             };
             let elapsed_nanos = elapsed.as_nanos() as u64;
-            if record_execution {
-                entry
-                    .execution_nanos
-                    .fetch_add(elapsed_nanos, Ordering::Relaxed);
-            }
             counters
                 .execution_nanos
                 .fetch_add(elapsed_nanos, Ordering::Relaxed);
-            if stepped {
-                counters.steps.fetch_add(1, Ordering::Relaxed);
-            }
             // Send the reply after accounting so callers observe up-to-date
             // `runtime_elapsed` and pool counters, but before `entries.remove`
             // cancels the runtime token (which `send_command` races against).
             match result {
-                Ok((turn, pending_reply)) => {
-                    if let Some((reply, response)) = pending_reply {
+                Ok(outcome) => {
+                    if outcome.record_execution {
+                        entry
+                            .execution_nanos
+                            .fetch_add(elapsed_nanos, Ordering::Relaxed);
+                    }
+                    if outcome.stepped {
+                        counters.steps.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some((reply, response)) = outcome.reply {
                         let _ = reply.send(response);
                     }
-                    match turn {
+                    match outcome.next {
                         TurnResult::Continue => {
                             entry.queued = Some(Instant::now());
                             ready.push_back(id);
