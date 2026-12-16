@@ -884,6 +884,8 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
                 let runtime_idle = entry.circuit.as_ref().map(|c| c.runtime_idle());
                 let _guard = entry.runtime.enter_foreground(runtime_idle);
                 let start = Instant::now();
+                // Unwind safety: a panic stops the whole pool, so this circuit is never
+                // stepped again, only dropped, and `Entry::drop` tolerates broken state.
                 let result = catch_unwind(AssertUnwindSafe(|| entry.turn()));
                 (result, start.elapsed())
             };
