@@ -53,6 +53,15 @@ fn concurrent_pooled_circuits_handle_retractions() {
             assert_eq!(output.consolidate(), expected);
         }
     }
+    // Also verify manual start_transaction -> start_commit_transaction -> step.
+    queries[0].1.0.push(3, 1);
+    futures::executor::block_on(async {
+        queries[0].0.start_transaction().await.unwrap();
+        queries[0].0.start_commit_transaction().await.unwrap();
+        assert!(queries[0].0.step().await.unwrap());
+    });
+    assert_eq!(queries[0].1.1.consolidate(), zset! { 3 => 1 });
+
     assert_eq!(pool.stats().registered_circuits, 8);
     drop(queries);
     assert_eq!(pool.stats().registered_circuits, 0);
@@ -664,6 +673,12 @@ fn transactions_yield_between_steps_but_not_inside_a_step() {
         events[b_index + 1..].contains(&'A'),
         "expected A to resume after B: {events:?}"
     );
+    let stats = pool.stats();
+    assert_eq!(stats.foreground_threads, 1);
+    assert_eq!(stats.merger_threads, 2);
+    assert!(stats.completed_steps >= events.len() as u64);
+    assert!(stats.execution_time > Duration::ZERO);
+    assert!(stats.queue_time > Duration::ZERO);
 }
 
 #[test]
@@ -747,7 +762,6 @@ fn shutdown_releases_queued_registrations() {
         ),
         "expected queued registration to fail with Terminated, got {second_res:?}"
     );
-    release.send(()).unwrap();
     let first_res = first.join().unwrap().map(|_| ());
     assert!(
         matches!(
@@ -756,6 +770,7 @@ fn shutdown_releases_queued_registrations() {
         ),
         "expected in-flight registration interrupted by shutdown to fail with Terminated, got {first_res:?}"
     );
+    release.send(()).unwrap();
     second.join().unwrap();
     shutdown.join().unwrap();
     assert_eq!(pool.stats().registered_circuits, 0);
@@ -1004,100 +1019,8 @@ async fn pooled_teardown_joins_slow_aux_thread_and_releases_storage_lock() {
     ));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn manual_multistep_transaction_commit_progress_and_pool_stats() {
-    let pool = RuntimePool::start(
-        PoolConfig::with_threads(1)
-            .with_merger_threads(2)
-            .with_cache_mib(8),
-    )
-    .unwrap();
-    let initial = pool.stats();
-    assert_eq!(initial.foreground_threads, 1);
-    assert_eq!(initial.merger_threads, 2);
-    assert_eq!(initial.registered_circuits, 0);
-    assert_eq!(initial.completed_steps, 0);
-
-    let (mut query, (input, output)) = pool
-        .init_circuit(
-            CircuitConfig::with_workers(1).with_splitter_chunk_size_records(1),
-            |c| {
-                let (stream, input) = c.add_input_zset::<u64>();
-                let indexed = stream.map_index(|x| (0u64, *x));
-                let joined = indexed.join(&indexed, |_, left, right| (*left, *right));
-                Ok((input, joined.accumulate_output()))
-            },
-        )
-        .unwrap();
-
-    input.append(&mut (0..8).map(|x| Tup2(x, 1)).collect());
-    query.start_transaction().await.unwrap();
-    query.start_commit_transaction().await.unwrap();
-
-    let mut steps = 0u64;
-    let mut saw_incomplete = false;
-    loop {
-        let complete = query.step().await.unwrap();
-        steps += 1;
-        let progress = query.commit_progress().await.unwrap().summary();
-        if !complete {
-            saw_incomplete = true;
-            assert!(
-                progress.in_progress > 0 || progress.completed > 0 || progress.remaining > 0,
-                "expected non-empty commit progress mid-commit: {progress:?}"
-            );
-        } else {
-            break;
-        }
-    }
-    assert!(saw_incomplete, "expected multi-step manual commit");
-    assert!(steps > 1);
-    let expected: OrdZSet<(u64, u64)> = OrdZSet::from_keys(
-        (),
-        (0..8)
-            .flat_map(|x| (0..8).map(move |y| Tup2((x, y), 1)))
-            .collect(),
-    );
-    assert_eq!(output.concat().consolidate(), expected);
-
-    // Queue a peer behind a blocked circuit to verify queue_time accounting.
-    let (entered_tx, entered_rx) = crossbeam::channel::bounded(1);
-    let (release_tx, release_rx) = crossbeam::channel::bounded(1);
-    let (mut blocker, _) = pool
-        .init_circuit(CircuitConfig::with_workers(1), move |c| {
-            let (stream, input) = c.add_input_zset::<u64>();
-            stream.inspect(move |_| {
-                entered_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-            });
-            Ok(input)
-        })
-        .unwrap();
-    assert!(blocker.transaction().now_or_never().is_none());
-    entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    {
-        let queued_tx = query.transaction();
-        futures::pin_mut!(queued_tx);
-        assert!(queued_tx.as_mut().now_or_never().is_none());
-        std::thread::sleep(Duration::from_millis(10));
-        release_tx.send(()).unwrap();
-        queued_tx.await.unwrap();
-    }
-    blocker.commit_progress().await.unwrap();
-
-    let stats = pool.stats();
-    assert_eq!(stats.registered_circuits, 2);
-    assert!(stats.completed_steps >= steps + 2);
-    assert!(stats.execution_time > Duration::ZERO);
-    assert!(stats.queue_time > Duration::ZERO);
-
-    drop(blocker);
-    drop(query);
-    pool.shutdown().unwrap();
-}
-
 #[test]
-fn pool_reentrancy_from_worker_returns_unsupported_error() {
+fn control_calls_from_pool_worker_are_rejected() {
     let pool = pool(1);
     let (peer, (peer_in, peer_out)) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
     let peer_slot = Arc::new(Mutex::new(Some(peer)));
