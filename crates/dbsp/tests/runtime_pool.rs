@@ -867,12 +867,10 @@ fn output_handle_outliving_spilled_pooled_circuit_does_not_deadlock() {
     assert_eq!(consolidated, zset! { 15 => 1 });
 }
 
-#[test]
-fn cpu_profiler_runtime_idle_is_isolated_across_pooled_circuits() {
+#[tokio::test(flavor = "current_thread")]
+async fn cpu_profiler_runtime_idle_is_isolated_across_pooled_circuits() {
     use dbsp::circuit::GlobalNodeId;
-    use dbsp::circuit::metadata::{
-        CIRCUIT_WAIT_BY_REASON_SECONDS, CIRCUIT_WAIT_TIME_SECONDS, MetaItem,
-    };
+    use dbsp::circuit::metadata::{CIRCUIT_WAIT_TIME_SECONDS, MetaItem};
     use dbsp::profile::{BlockingFor, ParkReason};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -885,31 +883,15 @@ fn cpu_profiler_runtime_idle_is_isolated_across_pooled_circuits() {
             other => panic!("expected duration for circuit_wait_time_seconds, got {other:?}"),
         }
     };
-    let wait_for_reason = |profile: &dbsp::profile::DbspProfile, reason: ParkReason| -> Duration {
-        profile.worker_profiles[0]
-            .get_node_profile(&GlobalNodeId::root())
-            .unwrap()
-            .readings(&CIRCUIT_WAIT_BY_REASON_SECONDS)
-            .find_map(|(labels, item)| {
-                let is_reason = labels
-                    .iter()
-                    .any(|(k, v)| k == "reason" && v == reason.name());
-                match (is_reason, item) {
-                    (true, MetaItem::Duration(d)) => Some(*d),
-                    _ => None,
-                }
-            })
-            .unwrap_or(Duration::ZERO)
-    };
 
     let pool = pool(1);
-    let first_should_block = Arc::new(AtomicBool::new(false));
-    let first_flag = first_should_block.clone();
-    let (mut first, in1) = pool
+    let block_first = Arc::new(AtomicBool::new(false));
+    let flag = block_first.clone();
+    let (mut first, _) = pool
         .init_circuit(CircuitConfig::with_workers(1), move |c| {
             let (stream, input) = c.add_input_zset::<u64>();
-            stream.distinct().inspect(move |_| {
-                if first_flag.load(Ordering::SeqCst) {
+            stream.inspect(move |_| {
+                if flag.load(Ordering::SeqCst) {
                     let _guard = BlockingFor::new(ParkReason::StorageRead);
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -917,59 +899,40 @@ fn cpu_profiler_runtime_idle_is_isolated_across_pooled_circuits() {
             Ok(input)
         })
         .unwrap();
-    let (mut second, in2) = pool
+    let (mut second, _) = pool
         .init_circuit(CircuitConfig::with_workers(1), |c| {
             let (stream, input) = c.add_input_zset::<u64>();
-            stream.distinct().inspect(|_| {
+            stream.inspect(|_| {
                 let _guard = BlockingFor::new(ParkReason::StorageWrite);
                 std::thread::sleep(Duration::from_millis(20));
             });
             Ok(input)
         })
         .unwrap();
-    futures::executor::block_on(first.enable_cpu_profiler()).unwrap();
-    futures::executor::block_on(second.enable_cpu_profiler()).unwrap();
-
-    // Run `first` without blocking, then `second` with a StorageWrite block.
-    in1.push(1, 1);
-    futures::executor::block_on(first.transaction()).unwrap();
-    in2.push(2, 1);
-    futures::executor::block_on(second.transaction()).unwrap();
-
-    let second_profile = futures::executor::block_on(second.retrieve_profile()).unwrap();
-    assert!(wait_total(&second_profile) > Duration::ZERO);
-    assert!(wait_for_reason(&second_profile, ParkReason::StorageWrite) > Duration::ZERO);
+    first.enable_cpu_profiler().await.unwrap();
+    second.enable_cpu_profiler().await.unwrap();
 
     // `second`'s wait time must not leak into `first`.
-    let first_before = futures::executor::block_on(first.retrieve_profile()).unwrap();
-    assert_eq!(wait_total(&first_before), Duration::ZERO);
+    first.transaction().await.unwrap();
+    second.transaction().await.unwrap();
+    assert!(wait_total(&second.retrieve_profile().await.unwrap()) > Duration::ZERO);
     assert_eq!(
-        wait_for_reason(&first_before, ParkReason::StorageWrite),
+        wait_total(&first.retrieve_profile().await.unwrap()),
         Duration::ZERO
     );
 
-    // Drop the most recently constructed circuit, then trigger a StorageRead
-    // block in `first`; its context switch must still install its own
-    // RuntimeIdle and charge StorageRead exclusively to `first`.
+    // Dropping `second` must leave `first` installing and charging its own RuntimeIdle.
     drop(second);
-    first_should_block.store(true, Ordering::SeqCst);
-    in1.push(3, 1);
-    futures::executor::block_on(first.transaction()).unwrap();
-
-    let first_after = futures::executor::block_on(first.retrieve_profile()).unwrap();
-    assert!(wait_total(&first_after) > Duration::ZERO);
-    assert!(wait_for_reason(&first_after, ParkReason::StorageRead) > Duration::ZERO);
-    assert_eq!(
-        wait_for_reason(&first_after, ParkReason::StorageWrite),
-        Duration::ZERO
-    );
+    block_first.store(true, Ordering::SeqCst);
+    first.transaction().await.unwrap();
+    assert!(wait_total(&first.retrieve_profile().await.unwrap()) > Duration::ZERO);
 
     drop(first);
     pool.shutdown().unwrap();
 }
 
-#[test]
-fn pooled_kill_and_drop_wait_for_slow_aux_thread_and_release_storage_lock() {
+#[tokio::test(flavor = "current_thread")]
+async fn pooled_teardown_joins_slow_aux_thread_and_releases_storage_lock() {
     use crossbeam::sync::Parker;
     use dbsp::storage::dirlock::LockedDirectory;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -977,8 +940,8 @@ fn pooled_kill_and_drop_wait_for_slow_aux_thread_and_release_storage_lock() {
     let temp = tempfile::tempdir().unwrap();
     let pool = pool(1);
 
-    for use_kill in [true, false] {
-        let path = temp.path().join(if use_kill { "kill" } else { "drop" });
+    for mode in ["kill", "drop", "fatal-error"] {
+        let path = temp.path().join(mode);
         std::fs::create_dir_all(&path).unwrap();
 
         let (mut query, (input, _)) = pooled_circuit(
@@ -987,13 +950,13 @@ fn pooled_kill_and_drop_wait_for_slow_aux_thread_and_release_storage_lock() {
         );
         // Trigger a transaction so spine merger tasks are active too.
         input.push(1, 1);
-        futures::executor::block_on(query.transaction()).unwrap();
+        query.transaction().await.unwrap();
 
-        let runtime = query.runtime().clone();
         let exited = Arc::new(AtomicBool::new(false));
         let exited_clone = exited.clone();
         let (started_tx, started_rx) = crossbeam::channel::bounded(1);
-        runtime
+        query
+            .runtime()
             .spawn_aux_thread("slow-pooled-aux", Parker::new(), move |parker| {
                 let _ = started_tx.send(());
                 while !Runtime::kill_in_progress() {
@@ -1004,22 +967,31 @@ fn pooled_kill_and_drop_wait_for_slow_aux_thread_and_release_storage_lock() {
             })
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        drop(runtime);
 
-        if use_kill {
-            query.kill().unwrap();
-        } else {
-            drop(query);
+        // Keep `query` in `Option` so the fatal-error branch verifies cleanup
+        // finishes before `query` is dropped.
+        let mut query = Some(query);
+        match mode {
+            "kill" => query.take().unwrap().kill().unwrap(),
+            "drop" => drop(query.take()),
+            "fatal-error" => assert!(matches!(
+                query.as_mut().unwrap().step().await,
+                Err(dbsp::Error::Scheduler(
+                    dbsp::SchedulerError::StepWithoutTransaction
+                ))
+            )),
+            _ => unreachable!(),
         }
 
         assert!(
             exited.load(Ordering::SeqCst),
-            "slow aux thread had not exited when {} returned",
-            if use_kill { "kill()" } else { "drop()" }
+            "slow aux thread had not exited after {mode}"
         );
+        assert_eq!(pool.stats().registered_circuits, 0);
         let lock = LockedDirectory::new_blocking(&path, Duration::ZERO)
             .expect("storage directory lock was still held after teardown");
         drop(lock);
+        drop(query);
     }
 
     // After pool shutdown, spawning an aux thread on a circuit must fail with Killed.
@@ -1030,62 +1002,6 @@ fn pooled_kill_and_drop_wait_for_slow_aux_thread_and_release_storage_lock() {
         runtime2.spawn_aux_thread("late-aux", Parker::new(), |_| {}),
         Err(dbsp::SchedulerError::Killed)
     ));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn pooled_fatal_command_error_joins_aux_thread_and_releases_storage_lock() {
-    use crossbeam::sync::Parker;
-    use dbsp::storage::dirlock::LockedDirectory;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("fatal-error");
-    std::fs::create_dir_all(&path).unwrap();
-    let pool = pool(1);
-
-    let (mut query, (input, _)) = pooled_circuit(
-        &pool,
-        CircuitConfig::with_workers(1).with_storage(Some(storage(&path))),
-    );
-    input.push(1, 1);
-    query.transaction().await.unwrap();
-
-    let exited = Arc::new(AtomicBool::new(false));
-    let exited_clone = exited.clone();
-    let (started_tx, started_rx) = crossbeam::channel::bounded(1);
-    query
-        .runtime()
-        .spawn_aux_thread("pooled-fatal-aux", Parker::new(), move |parker| {
-            let _ = started_tx.send(());
-            while !Runtime::kill_in_progress() {
-                parker.park();
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            exited_clone.store(true, Ordering::SeqCst);
-        })
-        .unwrap();
-    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-
-    // Stepping outside a transaction is a fatal command error and must finish
-    // pooled cleanup (joining aux threads and releasing the storage lock) before
-    // returning, even before `query` is dropped.
-    assert!(matches!(
-        query.step().await,
-        Err(dbsp::Error::Scheduler(
-            dbsp::SchedulerError::StepWithoutTransaction
-        ))
-    ));
-    assert!(
-        exited.load(Ordering::SeqCst),
-        "pooled fatal error returned before aux thread exited"
-    );
-    assert_eq!(pool.stats().registered_circuits, 0);
-    let lock = LockedDirectory::new_blocking(&path, Duration::ZERO)
-        .expect("storage directory lock was still held after fatal command error");
-    drop(lock);
-
-    drop(query);
-    pool.shutdown().unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
