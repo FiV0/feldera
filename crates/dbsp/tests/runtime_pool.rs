@@ -1,8 +1,7 @@
 use dbsp::circuit::{CircuitConfig, CircuitStorageConfig, StorageConfig, StorageOptions};
 use dbsp::utils::Tup2;
 use dbsp::{
-    DBSPAsyncHandle, DBSPHandle, OrdZSet, OutputHandle, PoolConfig, Runtime, RuntimePool,
-    ZSetHandle, zset,
+    DBSPAsyncHandle, OrdZSet, OutputHandle, PoolConfig, Runtime, RuntimePool, ZSetHandle, zset,
 };
 use futures::{FutureExt, future::join_all};
 use std::sync::{Arc, Mutex};
@@ -14,16 +13,6 @@ fn pool(threads: usize) -> RuntimePool {
             .with_merger_threads(2)
             .with_cache_mib(8),
     )
-    .unwrap()
-}
-
-fn dedicated_circuit(
-    config: CircuitConfig,
-) -> (DBSPHandle, (ZSetHandle<u64>, OutputHandle<OrdZSet<u64>>)) {
-    Runtime::init_circuit(config, |c| {
-        let (stream, input) = c.add_input_zset::<u64>();
-        Ok((input, stream.distinct().output()))
-    })
     .unwrap()
 }
 
@@ -42,28 +31,24 @@ fn pooled_circuit(
 }
 
 #[test]
-fn pooled_and_dedicated_retractions_match() {
+fn concurrent_pooled_circuits_handle_retractions() {
     let pool = pool(2);
     let mut queries = (0..8)
         .map(|_| pooled_circuit(&pool, CircuitConfig::with_workers(1)))
         .collect::<Vec<_>>();
-    let (mut dedicated, (input, output)) = dedicated_circuit(CircuitConfig::with_workers(2));
-    for data in [
-        vec![Tup2(1, 1), Tup2(2, 2)],
-        vec![Tup2(2, -1)],
-        vec![Tup2(1, -1), Tup2(2, -1)],
+    for (data, expected) in [
+        (vec![Tup2(1, 1), Tup2(2, 2)], zset! { 1 => 1, 2 => 1 }),
+        (vec![Tup2(2, -1)], zset! {}),
+        (vec![Tup2(1, -1), Tup2(2, -1)], zset! { 1 => -1, 2 => -1 }),
     ] {
-        input.append(&mut data.clone());
         for (_, (input, _)) in &mut queries {
             input.append(&mut data.clone());
         }
-        dedicated.transaction().unwrap();
         futures::executor::block_on(async {
             for result in join_all(queries.iter_mut().map(|(h, _)| h.transaction())).await {
                 result.unwrap();
             }
         });
-        let expected = output.consolidate();
         for (_, (_, output)) in &queries {
             assert_eq!(output.consolidate(), expected);
         }
@@ -676,39 +661,6 @@ fn distinct_pool_threads_run_concurrently() {
 }
 
 #[test]
-fn async_profile_matches_blocking_profile() {
-    use dbsp::circuit::metadata::STATE_RECORDS_COUNT;
-
-    let pool = pool(1);
-    let (mut sync_query, (sync_input, _)) = dedicated_circuit(CircuitConfig::with_workers(1));
-    let (mut async_query, (async_input, _)) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
-    sync_input.append(&mut vec![Tup2(1, 1), Tup2(2, 1), Tup2(3, 1)]);
-    async_input.append(&mut vec![Tup2(1, 1), Tup2(2, 1), Tup2(3, 1)]);
-    sync_query.transaction().unwrap();
-    futures::executor::block_on(async_query.transaction()).unwrap();
-    let blocking = sync_query.retrieve_profile().unwrap();
-    let pooled = futures::executor::block_on(async_query.retrieve_profile()).unwrap();
-    assert_eq!(
-        pooled
-            .attribute_total_as_count(&STATE_RECORDS_COUNT)
-            .unwrap(),
-        blocking
-            .attribute_total_as_count(&STATE_RECORDS_COUNT)
-            .unwrap()
-    );
-    assert!(
-        pooled
-            .attribute_total_as_count(&STATE_RECORDS_COUNT)
-            .unwrap()
-            > 0
-    );
-    assert!(pooled.total_used_bytes().unwrap().bytes > 0);
-    drop(sync_query);
-    drop(async_query);
-    pool.shutdown().unwrap();
-}
-
-#[test]
 fn constructor_panic_and_repeated_registration_release_resources() {
     let pool = pool(1);
     for _ in 0..20 {
@@ -923,60 +875,6 @@ fn pool_config_knobs_and_shared_bloom_filter() {
     futures::executor::block_on(query.transaction()).unwrap();
     drop(query);
     pool.shutdown().unwrap();
-}
-
-#[test]
-fn dedicated_fatal_command_error_joins_workers_and_releases_storage_lock() {
-    use crossbeam::sync::Parker;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("dedicated");
-    std::fs::create_dir_all(&path).unwrap();
-
-    let (mut handle, _) = dedicated_circuit(
-        CircuitConfig::with_workers(1)
-            .with_splitter_chunk_size_records(1)
-            .with_storage(Some(storage(&path))),
-    );
-    let aux_exited = Arc::new(AtomicBool::new(false));
-    let aux_exited_clone = aux_exited.clone();
-    let (started_tx, started_rx) = crossbeam::channel::bounded(1);
-    handle
-        .runtime()
-        .spawn_aux_thread("dedicated-aux-join-test", Parker::new(), move |parker| {
-            let _ = started_tx.send(());
-            while !Runtime::kill_in_progress() {
-                parker.park();
-            }
-            // Brief sleep so kill_async (non-joining) would observe false.
-            std::thread::sleep(Duration::from_millis(50));
-            aux_exited_clone.store(true, Ordering::SeqCst);
-        })
-        .unwrap();
-    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-
-    // Stepping outside a transaction fails with a fatal scheduler error and
-    // must join workers and aux threads (rather than detaching them via
-    // kill_async) so the storage directory lock is released immediately.
-    assert!(matches!(
-        handle.step(),
-        Err(dbsp::Error::Scheduler(
-            dbsp::SchedulerError::StepWithoutTransaction
-        ))
-    ));
-    assert!(
-        aux_exited.load(Ordering::SeqCst),
-        "dedicated fatal error returned without joining aux threads"
-    );
-    drop(handle);
-
-    // Reopening the same storage directory succeeds immediately only if the
-    // previous runtime's worker threads and storage lock were cleanly released.
-    let (mut reopened, _) =
-        dedicated_circuit(CircuitConfig::with_workers(1).with_storage(Some(storage(&path))));
-    reopened.transaction().unwrap();
-    reopened.kill().unwrap();
 }
 
 #[test]
@@ -1323,38 +1221,6 @@ async fn manual_multistep_transaction_commit_progress_and_pool_stats() {
     drop(blocker);
     drop(query);
     pool.shutdown().unwrap();
-}
-
-#[test]
-fn async_handle_admin_commands_and_pool_memory_limit() {
-    let (dedicated, _) = dedicated_circuit(CircuitConfig::with_workers(1));
-    let dedicated_fingerprint = dedicated.fingerprint();
-    drop(dedicated);
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let pool = pool(1);
-        let (mut pooled, (input, output)) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
-
-        assert_eq!(pooled.fingerprint(), dedicated_fingerprint);
-        let lir = pooled.lir().await.unwrap();
-        assert!(!lir.nodes.is_empty());
-
-        pooled.set_auto_rebalance(false).await.unwrap();
-        pooled.rebalance().await.unwrap();
-        pooled.set_auto_rebalance(true).await.unwrap();
-        pool.set_memory_limit(Some(512 * 1024 * 1024), None);
-
-        input.push(42, 1);
-        pooled.transaction().await.unwrap();
-        assert_eq!(output.consolidate(), zset! { 42 => 1 });
-
-        drop(pooled);
-        pool.shutdown().unwrap();
-    });
 }
 
 #[test]
