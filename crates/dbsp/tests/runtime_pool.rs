@@ -182,7 +182,20 @@ fn invalid_configuration_and_unsupported_operations_are_nonfatal() {
     );
 
     let temp = tempfile::tempdir().unwrap();
-    let pool = pool(1);
+    let pool = RuntimePool::start(
+        PoolConfig::with_threads(2)
+            .with_merger_threads(1)
+            .with_cache_mib(8)
+            .with_reserved_memory_bytes(1024 * 1024)
+            .with_buffer_cache_strategy(BufferCacheStrategy::S3Fifo)
+            .with_buffer_max_buckets(4)
+            .with_buffer_cache_allocation_strategy(
+                BufferCacheAllocationStrategy::SharedPerWorkerPair,
+            )
+            .with_fbuf_slab_size_per_class(ConfigSize::from_bytes(64 * 1024))
+            .with_adaptive_bloom_filter(true),
+    )
+    .unwrap();
 
     // Per-circuit layout and shared-resource rejections.
     assert_invalid(
@@ -307,8 +320,12 @@ fn invalid_configuration_and_unsupported_operations_are_nonfatal() {
     );
 
     assert_eq!(pool.stats().registered_circuits, 0);
+    // Pooled circuits inherit the pool's shared adaptive Bloom filter manager.
     let (mut query, _) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
+    assert!(query.runtime().bloom_filter_max_modules().is_some());
     futures::executor::block_on(query.transaction()).unwrap();
+    drop(query);
+    pool.shutdown().unwrap();
 }
 
 #[test]
@@ -815,34 +832,6 @@ fn concurrent_shutdown_callers_wait_for_workers() {
         !returned_early,
         "shutdown returned before the worker exited"
     );
-}
-
-#[test]
-fn pool_config_knobs_and_shared_bloom_filter() {
-    use feldera_types::config::dev_tweaks::{BufferCacheAllocationStrategy, BufferCacheStrategy};
-    use feldera_types::size::ConfigSize;
-
-    let pool = RuntimePool::start(
-        PoolConfig::with_threads(2)
-            .with_merger_threads(1)
-            .with_cache_mib(8)
-            .with_reserved_memory_bytes(1024 * 1024)
-            .with_buffer_cache_strategy(BufferCacheStrategy::S3Fifo)
-            .with_buffer_max_buckets(4)
-            .with_buffer_cache_allocation_strategy(
-                BufferCacheAllocationStrategy::SharedPerWorkerPair,
-            )
-            .with_fbuf_slab_size_per_class(ConfigSize::from_bytes(64 * 1024))
-            .with_adaptive_bloom_filter(true),
-    )
-    .unwrap();
-
-    // Pooled circuit inherits the pool's shared adaptive Bloom filter manager.
-    let (mut query, _) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
-    assert!(query.runtime().bloom_filter_max_modules().is_some());
-    futures::executor::block_on(query.transaction()).unwrap();
-    drop(query);
-    pool.shutdown().unwrap();
 }
 
 #[test]
