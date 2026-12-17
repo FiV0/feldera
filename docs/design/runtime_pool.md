@@ -63,10 +63,15 @@ change with the physical pool size.
 
 Each worker has a message channel and a FIFO ready queue. In each loop, the
 worker reads a maximum of 64 wake messages. It also handles at most one message
-that creates or removes a circuit. Before the worker builds a circuit, it reads
-the kill signal so that shutdown does not build queued circuits. Then the
-worker runs one turn of the circuit at the front of the ready queue. This limit
-stops a high message rate or many control messages from starving circuit steps.
+that creates or removes a circuit. Then the worker runs one turn of the circuit
+at the front of the ready queue. This limit stops a high message rate or many
+control messages from starving circuit steps.
+
+The worker reads the kill signal at the top of each loop and after each
+message, and exits as soon as the signal is raised, so shutdown does not build
+circuits that are still queued. It does not read the signal again inside a
+build. A circuit whose `Create` message the worker takes just as shutdown
+begins is still built, and the worker then drops it without running it.
 
 An idle worker blocks on its message channel. When a message arrives, when the
 pool shuts down, or when a panic stops the pool, the worker wakes. An idle
@@ -199,10 +204,11 @@ circuits.
    circuit exit. Then it joins the auxiliary threads and clears the local store.
 5. The other circuits on the pool continue without interruption.
 
-If the caller releases a handle on a pool thread, the pool does not wait
-synchronously for removal. The worker drops the circuit graph on its next turn
-and moves merger, auxiliary thread, and local store cleanup to a background
-task. As a result, a worker thread never blocks on its own queue.
+Removal waits for the worker, so a worker thread must not release a handle of
+its own pool. Dropping or killing a `DBSPAsyncHandle`, or dropping the last
+`RuntimePool` handle, on a worker of the same pool panics instead of blocking
+on its own queue. The panic fails the whole pool, and every caller that waits
+on the pool gets `WorkerPanic`.
 
 ### Shutdown
 
