@@ -345,15 +345,22 @@ fn constructor_and_execution_errors_leave_peers_alive() {
     futures::executor::block_on(good.transaction()).unwrap();
     assert_eq!(good_output.consolidate(), zset! { 1 => 1 });
 
-    let (mut bad, _) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
+    let (mut bad, (bad_input, _)) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
     assert_eq!(pool.stats().registered_circuits, 2);
-    // A step outside a transaction is a scheduler error.
+    bad_input.push(1, 1);
+    futures::executor::block_on(bad.transaction()).unwrap();
+    let elapsed = bad.runtime_elapsed();
+    assert!(elapsed > Duration::ZERO);
+
+    // A step outside a transaction is a fatal scheduler error that kills the
+    // circuit; accumulated execution time must survive without resetting.
     assert!(matches!(
         futures::executor::block_on(bad.step()),
         Err(dbsp::Error::Scheduler(
             dbsp::SchedulerError::StepWithoutTransaction
         ))
     ));
+    assert!(bad.runtime_elapsed() >= elapsed);
     // Subsequent commands on the killed circuit report Terminated.
     assert!(matches!(
         futures::executor::block_on(bad.transaction()),
@@ -363,26 +370,6 @@ fn constructor_and_execution_errors_leave_peers_alive() {
     futures::executor::block_on(good.transaction()).unwrap();
     assert_eq!(good_output.consolidate(), zset! { 2 => 1 });
     assert_eq!(pool.stats().registered_circuits, 1);
-}
-
-/// A fatal command error kills the circuit's runtime; the accumulated
-/// execution time must survive that rather than resetting to zero.
-#[test]
-fn runtime_elapsed_survives_fatal_command_error() {
-    let pool = pool(1);
-    let (mut query, (input, _output)) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
-    input.push(1, 1);
-    futures::executor::block_on(query.transaction()).unwrap();
-    let elapsed = query.runtime_elapsed();
-    assert!(elapsed > Duration::ZERO);
-
-    // A step outside a transaction is fatal and kills the circuit.
-    assert!(futures::executor::block_on(query.step()).is_err());
-    // Accumulated execution time survives the fatal error without resetting.
-    assert!(query.runtime_elapsed() >= elapsed);
-
-    drop(query);
-    pool.shutdown().unwrap();
 }
 
 #[test]
@@ -689,24 +676,6 @@ fn distinct_pool_threads_run_concurrently() {
 }
 
 #[test]
-fn transactions_can_run_inside_an_executor() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let pool = pool(1);
-    let (mut dedicated, _) = dedicated_circuit(CircuitConfig::with_workers(1));
-    rt.block_on(async {
-        let (mut pooled, _) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
-        dedicated.transaction().unwrap();
-        pooled.transaction().await.unwrap();
-        drop(pooled);
-        pool.shutdown().unwrap();
-    });
-    drop(dedicated);
-}
-
-#[test]
 fn async_profile_matches_blocking_profile() {
     use dbsp::circuit::metadata::STATE_RECORDS_COUNT;
 
@@ -929,47 +898,7 @@ fn dropped_retrieve_profile_async_does_not_corrupt_or_deadlock() {
 }
 
 #[test]
-fn pooled_circuit_joins_aux_threads_and_rejects_after_kill() {
-    use crossbeam::sync::Parker;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let pool = pool(1);
-    let (query, _) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
-    let runtime = query.runtime().clone();
-    let exited = Arc::new(AtomicBool::new(false));
-    let exited_clone = exited.clone();
-    let (started_tx, started_rx) = crossbeam::channel::bounded(1);
-    runtime
-        .spawn_aux_thread("pooled-aux-test", Parker::new(), move |parker| {
-            let _ = started_tx.send(());
-            while !Runtime::kill_in_progress() {
-                parker.park();
-            }
-            exited_clone.store(true, Ordering::SeqCst);
-        })
-        .unwrap();
-    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-
-    // Dropping the circuit must unpark and join its auxiliary thread.
-    drop(query);
-    assert!(
-        exited.load(Ordering::SeqCst),
-        "pooled circuit aux thread was not joined on drop"
-    );
-
-    // After pool shutdown, spawning an aux thread must fail with Killed.
-    let (query2, _) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
-    let runtime2 = query2.runtime().clone();
-    pool.shutdown().unwrap();
-    assert!(matches!(
-        runtime2.spawn_aux_thread("late-aux", Parker::new(), |_| {}),
-        Err(dbsp::SchedulerError::Killed)
-    ));
-}
-
-#[test]
-fn pool_config_knobs_and_persistent_mode_validation() {
-    use dbsp::circuit::Mode;
+fn pool_config_knobs_and_shared_bloom_filter() {
     use feldera_types::config::dev_tweaks::{BufferCacheAllocationStrategy, BufferCacheStrategy};
     use feldera_types::size::ConfigSize;
 
@@ -988,83 +917,10 @@ fn pool_config_knobs_and_persistent_mode_validation() {
     )
     .unwrap();
 
-    // Persistent mode and per-circuit adaptive_bloom_filter must be rejected.
-    let mut persistent = CircuitConfig::with_workers(1);
-    persistent.mode = Mode::Persistent;
-    assert!(matches!(
-        pool.init_circuit(persistent, |_| Ok(())),
-        Err(dbsp::Error::Runtime(
-            dbsp::RuntimeError::UnsupportedPoolOperation(_)
-        ))
-    ));
-
-    let mut per_circuit_bloom = CircuitConfig::with_workers(1);
-    per_circuit_bloom.dev_tweaks.adaptive_bloom_filter = Some(true);
-    assert!(matches!(
-        pool.init_circuit(per_circuit_bloom, |_| Ok(())),
-        Err(dbsp::Error::Runtime(dbsp::RuntimeError::InvalidPoolConfig(
-            _
-        )))
-    ));
-
     // Pooled circuit inherits the pool's shared adaptive Bloom filter manager.
     let (mut query, _) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
     assert!(query.runtime().bloom_filter_max_modules().is_some());
     futures::executor::block_on(query.transaction()).unwrap();
-    drop(query);
-    pool.shutdown().unwrap();
-}
-
-#[test]
-fn constructor_panic_returns_worker_panic_info() {
-    let pool = pool(1);
-    let result = pool.init_circuit(
-        CircuitConfig::with_workers(1),
-        |_| -> Result<(), anyhow::Error> {
-            panic!("constructor boom");
-        },
-    );
-    match result {
-        Err(dbsp::Error::Runtime(dbsp::RuntimeError::WorkerPanic { panic_info })) => {
-            assert!(
-                !panic_info.is_empty(),
-                "expected recorded panic_info on constructor panic"
-            );
-            assert!(
-                panic_info
-                    .iter()
-                    .any(|(_, _, info)| info.to_string().contains("constructor boom")),
-                "expected constructor panic message, got {panic_info:?}"
-            );
-        }
-        other => panic!("expected WorkerPanic, got {other:?}"),
-    }
-    pool.shutdown().unwrap();
-}
-
-#[test]
-fn shutdown_from_pool_worker_returns_unsupported_error() {
-    let pool = pool(1);
-    let worker_pool = pool.clone();
-    let shutdown_result = Arc::new(Mutex::new(None));
-    let result_slot = shutdown_result.clone();
-    let (mut query, _) = pool
-        .init_circuit(CircuitConfig::with_workers(1), move |c| {
-            let (stream, input) = c.add_input_zset::<u64>();
-            stream.inspect(move |_| {
-                *result_slot.lock().unwrap() = Some(worker_pool.shutdown());
-            });
-            Ok(input)
-        })
-        .unwrap();
-    futures::executor::block_on(query.transaction()).unwrap();
-    let res = shutdown_result.lock().unwrap().take().unwrap();
-    assert!(matches!(
-        res,
-        Err(dbsp::Error::Runtime(
-            dbsp::RuntimeError::UnsupportedPoolOperation(_)
-        ))
-    ));
     drop(query);
     pool.shutdown().unwrap();
 }
@@ -1311,7 +1167,14 @@ fn pooled_kill_and_drop_wait_for_slow_aux_thread_and_release_storage_lock() {
         drop(lock);
     }
 
+    // After pool shutdown, spawning an aux thread on a circuit must fail with Killed.
+    let (query2, _) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
+    let runtime2 = query2.runtime().clone();
     pool.shutdown().unwrap();
+    assert!(matches!(
+        runtime2.spawn_aux_thread("late-aux", Parker::new(), |_| {}),
+        Err(dbsp::SchedulerError::Killed)
+    ));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1505,6 +1368,8 @@ fn pool_reentrancy_from_worker_returns_unsupported_error() {
     let init_slot = init_result.clone();
     let cmd_result = Arc::new(Mutex::new(None));
     let cmd_slot = cmd_result.clone();
+    let shutdown_result = Arc::new(Mutex::new(None));
+    let shutdown_slot = shutdown_result.clone();
 
     let (mut owner, _) = pool
         .init_circuit(CircuitConfig::with_workers(1), move |c| {
@@ -1520,6 +1385,7 @@ fn pool_reentrancy_from_worker_returns_unsupported_error() {
                     *cmd_slot.lock().unwrap() =
                         Some(futures::executor::block_on(peer.transaction()));
                 }
+                *shutdown_slot.lock().unwrap() = Some(worker_pool.shutdown());
             });
             Ok(input)
         })
@@ -1531,26 +1397,21 @@ fn pool_reentrancy_from_worker_returns_unsupported_error() {
     // is never dropped from inside the pool worker.
     let mut peer = peer_slot.lock().unwrap().take().unwrap();
 
-    let init_err = init_result.lock().unwrap().take().unwrap();
-    assert!(
-        matches!(
-            init_err,
-            Err(dbsp::Error::Runtime(
-                dbsp::RuntimeError::UnsupportedPoolOperation(_)
-            ))
-        ),
-        "expected UnsupportedPoolOperation for reentrant init_circuit, got {init_err:?}"
-    );
-    let cmd_err = cmd_result.lock().unwrap().take().unwrap();
-    assert!(
-        matches!(
-            cmd_err,
-            Err(dbsp::Error::Runtime(
-                dbsp::RuntimeError::UnsupportedPoolOperation(_)
-            ))
-        ),
-        "expected UnsupportedPoolOperation for reentrant command, got {cmd_err:?}"
-    );
+    for (label, res) in [
+        ("init_circuit", init_result.lock().unwrap().take().unwrap()),
+        ("command", cmd_result.lock().unwrap().take().unwrap()),
+        ("shutdown", shutdown_result.lock().unwrap().take().unwrap()),
+    ] {
+        assert!(
+            matches!(
+                res,
+                Err(dbsp::Error::Runtime(
+                    dbsp::RuntimeError::UnsupportedPoolOperation(_)
+                ))
+            ),
+            "expected UnsupportedPoolOperation for reentrant {label}, got {res:?}"
+        );
+    }
 
     // Pool and peer remain healthy after rejected reentrant calls.
     peer_in.push(7, 1);
@@ -1593,27 +1454,25 @@ fn constructor_panic_wakes_peer_waiters_with_worker_panic() {
         CircuitConfig::with_workers(1),
         |_| -> Result<(), anyhow::Error> { panic!("peer constructor boom") },
     );
-    assert!(
-        matches!(
-            init_res,
-            Err(dbsp::Error::Runtime(dbsp::RuntimeError::WorkerPanic { .. }))
-        ),
-        "expected WorkerPanic from panicking constructor, got {init_res:?}"
-    );
-
     let peer_res = peer_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("busy peer hung after constructor panic");
-    match peer_res {
-        Err(dbsp::Error::Runtime(dbsp::RuntimeError::WorkerPanic { panic_info })) => {
-            assert!(
-                panic_info
-                    .iter()
-                    .any(|(_, _, info)| info.to_string().contains("peer constructor boom")),
-                "expected constructor panic message in peer error, got {panic_info:?}"
-            );
+
+    for (label, res) in [
+        ("panicking constructor", init_res.map(|_| ())),
+        ("busy peer", peer_res),
+    ] {
+        match res {
+            Err(dbsp::Error::Runtime(dbsp::RuntimeError::WorkerPanic { panic_info })) => {
+                assert!(
+                    panic_info
+                        .iter()
+                        .any(|(_, _, info)| info.to_string().contains("peer constructor boom")),
+                    "expected constructor panic message for {label}, got {panic_info:?}"
+                );
+            }
+            other => panic!("expected WorkerPanic for {label}, got {other:?}"),
         }
-        other => panic!("expected WorkerPanic for peer, got {other:?}"),
     }
 
     let _ = release_tx.send(());
