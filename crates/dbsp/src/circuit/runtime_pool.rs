@@ -365,7 +365,7 @@ impl RuntimePool {
         T: Send + 'static,
     {
         let config = config.into();
-        validate(&config)?;
+        validate(&config, &self.0.config)?;
         if self.0.on_pool_thread() {
             return Err(unsupported(
                 "registering a circuit from a worker of the same pool",
@@ -508,7 +508,7 @@ fn terminated() -> Error {
     Error::Runtime(RuntimeError::Terminated)
 }
 
-fn validate(config: &CircuitConfig) -> Result<(), Error> {
+fn validate(config: &CircuitConfig, pool: &PoolConfig) -> Result<(), Error> {
     if config.layout.is_multihost() || config.layout.n_workers() != 1 {
         return Err(invalid(
             "pooled circuits require a single-host layout with exactly one worker",
@@ -533,6 +533,19 @@ fn validate(config: &CircuitConfig) -> Result<(), Error> {
     {
         return Err(invalid(
             "configure thread, memory, cache, allocator and Bloom filter resources on the pool",
+        ));
+    }
+    // The shared adaptive Bloom filter manager trims every enrolled filter to
+    // the pool's rate, so a per-circuit rate would be silently overridden.
+    if pool.adaptive_bloom_filter
+        && (tweaks.bloom_false_positive_rate.is_some()
+            || config
+                .storage
+                .as_ref()
+                .is_some_and(|storage| storage.options.bloom_false_positive_rate.is_some()))
+    {
+        return Err(invalid(
+            "a per-circuit Bloom filter false positive rate is not supported when the pool enables adaptive Bloom filters",
         ));
     }
     if config.mode == Mode::Persistent
