@@ -375,7 +375,7 @@ fn drop_one_circuit_and_shutdown_pool() {
 }
 
 #[test]
-fn dropped_async_future_is_drained_before_next_transaction() {
+fn dropped_command_futures_complete_in_order_without_corrupting_replies() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let pool = pool(1);
@@ -398,18 +398,32 @@ fn dropped_async_future_is_drained_before_next_transaction() {
 
     input.push(1, 1);
     // The operator blocks on `release_rx`, so `now_or_never()` is guaranteed
-    // to drop the future while the transaction is still in flight.
+    // to drop the transaction future while it is in flight.
     assert!(query.transaction().now_or_never().is_none());
     entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    // Queue and drop several non-unit `retrieve_profile()` futures behind the
+    // in-flight transaction; none may block the worker or leak stale replies.
+    for _ in 0..8 {
+        assert!(query.retrieve_profile().now_or_never().is_none());
+    }
+
     release_tx.send(()).unwrap();
 
-    // The first transaction remains pending and completes in FIFO order before
-    // subsequent commands run.
+    // Subsequent commands run in FIFO order after the dropped transaction and
+    // profile requests finish.
     futures::executor::block_on(query.commit_progress()).unwrap();
     assert_eq!(output.consolidate(), zset! {1 => 1});
+
     input.push(2, 1);
     futures::executor::block_on(query.transaction()).unwrap();
     assert_eq!(output.consolidate(), zset! {2 => 1});
+
+    let profile = futures::executor::block_on(query.retrieve_profile()).unwrap();
+    assert!(profile.total_used_bytes().is_ok());
+
+    drop(query);
+    pool.shutdown().unwrap();
 }
 
 #[test]
@@ -801,52 +815,6 @@ fn concurrent_shutdown_callers_wait_for_workers() {
         !returned_early,
         "shutdown returned before the worker exited"
     );
-}
-
-#[test]
-fn dropped_retrieve_profile_async_does_not_corrupt_or_deadlock() {
-    let pool = pool(1);
-    let (entered_tx, entered_rx) = crossbeam::channel::bounded(1);
-    let (release_tx, release_rx) = crossbeam::channel::bounded(1);
-    let (mut blocker, _) = pool
-        .init_circuit(CircuitConfig::with_workers(1), move |c| {
-            let (stream, input) = c.add_input_zset::<u64>();
-            stream.inspect(move |_| {
-                entered_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-            });
-            Ok(input)
-        })
-        .unwrap();
-    let (mut query, (input, output)) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
-    input.push(10, 1);
-    futures::executor::block_on(query.transaction()).unwrap();
-    assert_eq!(output.consolidate(), zset! {10 => 1});
-
-    // Pin the sole pool worker so every `retrieve_profile()` future is
-    // deterministically dropped while queued rather than racing completion.
-    assert!(blocker.transaction().now_or_never().is_none());
-    entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-
-    // Drop several async profile requests mid-flight; none may block the pool
-    // worker or leave stale responses for subsequent commands.
-    for _ in 0..8 {
-        assert!(query.retrieve_profile().now_or_never().is_none());
-    }
-
-    release_tx.send(()).unwrap();
-    futures::executor::block_on(blocker.commit_progress()).unwrap();
-
-    input.push(20, 1);
-    futures::executor::block_on(query.transaction()).unwrap();
-    assert_eq!(output.consolidate(), zset! {20 => 1});
-
-    let profile = futures::executor::block_on(query.retrieve_profile()).unwrap();
-    assert!(profile.total_used_bytes().is_ok());
-
-    drop(blocker);
-    drop(query);
-    pool.shutdown().unwrap();
 }
 
 #[test]
