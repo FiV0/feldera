@@ -109,6 +109,8 @@ pub enum Error {
     /// while another exists.
     BootstrapCircuit(String),
     Terminated,
+    InvalidPoolConfig(String),
+    UnsupportedPoolOperation(String),
 }
 
 impl DetailedError for Error {
@@ -120,6 +122,8 @@ impl DetailedError for Error {
             Self::WorkerPanic { .. } => Cow::from("WorkerPanic"),
             Self::CheckpointPanic(_) => Cow::from("CheckpointPanic"),
             Self::Terminated => Cow::from("Terminated"),
+            Self::InvalidPoolConfig(_) => Cow::from("InvalidPoolConfig"),
+            Self::UnsupportedPoolOperation(_) => Cow::from("UnsupportedPoolOperation"),
             Self::IncompatibleStorage => Cow::from("IncompatibleStorage"),
             Self::CheckpointParseError(_) => Cow::from("CheckpointParseError"),
             Self::BootstrapCircuit(_) => Cow::from("BootstrapCircuit"),
@@ -130,6 +134,12 @@ impl DetailedError for Error {
 impl Display for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), FmtError> {
         match self {
+            Self::InvalidPoolConfig(message) => {
+                write!(f, "Invalid runtime pool configuration: {message}")
+            }
+            Self::UnsupportedPoolOperation(message) => {
+                write!(f, "Unsupported runtime pool operation: {message}")
+            }
             Self::UnknownPersistentId(persistent_id) => {
                 write!(f, "Unknown persistent node id: {persistent_id}")
             }
@@ -188,6 +198,52 @@ thread_local! {
     /// but is neither a DBSP foreground nor a background thread.
     static CURRENT_THREAD_TYPE: Cell<Option<ThreadType>> = const { Cell::new(None) };
 
+}
+
+// Background tasks can belong to different circuits on the same merger thread.
+tokio::task_local! {
+    pub(crate) static TOKIO_RUNTIME: RefCell<Option<Runtime>>;
+}
+
+fn try_with_runtime<T>(f: impl FnOnce(&RefCell<Option<Runtime>>) -> T) -> Option<T> {
+    let mut f = Some(f);
+    TOKIO_RUNTIME
+        .try_with(|runtime| f.take().unwrap()(runtime))
+        .ok()
+        .or_else(|| RUNTIME.try_with(f.take().unwrap()).ok())
+}
+
+fn with_runtime<T>(f: impl FnOnce(&RefCell<Option<Runtime>>) -> T) -> T {
+    let mut f = Some(f);
+    TOKIO_RUNTIME
+        .try_with(|runtime| f.take().unwrap()(runtime))
+        .unwrap_or_else(|_| RUNTIME.with(f.take().unwrap()))
+}
+
+/// Installs one circuit's context for a complete foreground operation, and
+/// restores the thread's previous context when dropped.
+///
+/// Returned by [Runtime::enter_foreground].  Unlike [RuntimeGuard], it makes
+/// the thread the runtime's foreground worker 0, with that worker's buffer
+/// cache, slab allocator, and active `RuntimeIdle`.
+pub(super) struct ForegroundGuard {
+    runtime: Option<Runtime>,
+    worker: usize,
+    thread_type: Option<ThreadType>,
+    cache: Option<Arc<BufferCache>>,
+    slabs: Option<Arc<FBufSlabs>>,
+    runtime_idle: Option<crate::profile::RuntimeIdle>,
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        RUNTIME.set(self.runtime.take());
+        WORKER_INDEX.set(self.worker);
+        CURRENT_THREAD_TYPE.set(self.thread_type);
+        BUFFER_CACHE.set(self.cache.take());
+        set_thread_slab_pool(self.slabs.take());
+        crate::profile::replace_runtime_idle(self.runtime_idle.take());
+    }
 }
 
 // Thread-local variables set for all foreground worker threads.
@@ -387,7 +443,43 @@ struct MemoryLimit {
     page_cache: Option<page_cache::Target>,
 }
 
+/// Per-circuit state kept only for circuits running inside a [RuntimePool].
+struct PooledState {
+    parent: Runtime,
+    worker: usize,
+    merger_tasks: Mutex<usize>,
+    mergers_done: std::sync::Condvar,
+    /// Serializes `join_aux_threads` so `Registration::kill` and
+    /// `PoolInner::shutdown` both wait if the other has already drained
+    /// `aux_threads` and is still joining them.
+    aux_join_lock: Mutex<()>,
+}
+
+/// Role this runtime plays with respect to a [RuntimePool].
+enum PoolRole {
+    /// A regular standalone runtime that owns its own threads and resources.
+    Standalone,
+    /// The root runtime of a [RuntimePool], which owns the pool's shared
+    /// threads, caches, slab allocators, RSS monitor, and panic state.
+    Root,
+    /// A circuit hosted inside a [RuntimePool].
+    Circuit(Box<PooledState>),
+}
+
+/// Initialization arguments describing how a new [RuntimeInner] participates
+/// in a [RuntimePool].
+enum PoolInit {
+    /// A regular standalone runtime.
+    Standalone,
+    /// The root runtime of a [RuntimePool], with its total shared buffer-cache
+    /// budget in MiB.
+    Root { cache_mib: usize },
+    /// A circuit hosted inside a [RuntimePool] on `worker`.
+    Circuit { parent: Runtime, worker: usize },
+}
+
 struct RuntimeInner {
+    pool: PoolRole,
     layout: Layout,
     mode: Mode,
     step_size: StepSize,
@@ -576,6 +668,18 @@ impl KillSignal {
     fn token(&self) -> CancellationToken {
         self.token.clone()
     }
+
+    /// A new, unraised signal whose token is cancelled when `self` is raised.
+    ///
+    /// Raising the child does not raise `self`.  [KillSignal::is_raised] on
+    /// the child does not see the parent; a caller that needs both must check
+    /// both.
+    fn child(&self) -> Self {
+        Self {
+            raised: AtomicBool::new(false),
+            token: self.token.child_token(),
+        }
+    }
 }
 
 /// The runtime's "a thread panicked" latch.
@@ -592,6 +696,8 @@ impl KillSignal {
 struct PanicSignal {
     sender: Mutex<Option<Sender<()>>>,
     receiver: Receiver<()>,
+    /// Cancelled after `sender` is dropped so an async waiter wakes up.
+    token: CancellationToken,
 }
 
 impl PanicSignal {
@@ -600,6 +706,7 @@ impl PanicSignal {
         Self {
             sender: Mutex::new(Some(sender)),
             receiver,
+            token: CancellationToken::new(),
         }
     }
 
@@ -611,6 +718,7 @@ impl PanicSignal {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        self.token.cancel();
     }
 
     /// Whether the signal is raised.
@@ -622,9 +730,25 @@ impl PanicSignal {
     fn receiver(&self) -> Receiver<()> {
         self.receiver.clone()
     }
+
+    /// A token that [PanicSignal::raise] cancels, for awaiting a panic.
+    fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
 }
 
 impl RuntimeInner {
+    fn pooled(&self) -> Option<&PooledState> {
+        match &self.pool {
+            PoolRole::Circuit(state) => Some(state),
+            PoolRole::Standalone | PoolRole::Root => None,
+        }
+    }
+
+    fn is_pool_root(&self) -> bool {
+        matches!(self.pool, PoolRole::Root)
+    }
+
     /// Wakes every aux thread so that it can notice the kill signal.
     fn unpark_aux_threads(&self) {
         for (_handle, unparker) in self.aux_threads.lock().unwrap().iter() {
@@ -641,13 +765,16 @@ impl RuntimeInner {
     /// aux thread that reaches for `aux_threads` on its way out would
     /// otherwise deadlock against the join waiting for it.
     fn join_aux_threads(&self) {
+        let _join_guard = self
+            .pooled()
+            .map(|pooled| pooled.aux_join_lock.lock().unwrap());
         let aux_threads: Vec<_> = self.aux_threads.lock().unwrap().drain(..).collect();
         for (handle, _unparker) in aux_threads {
             let _ = handle.join();
         }
     }
 
-    fn new(config: CircuitConfig) -> Result<Self, DbspError> {
+    fn new(config: CircuitConfig, pool: PoolInit) -> Result<Self, DbspError> {
         let nworkers = config.layout.local_workers().len();
         let buffer_cache_strategy = config.dev_tweaks.buffer_cache_strategy();
         let buffer_max_buckets = config.dev_tweaks.buffer_max_buckets;
@@ -679,41 +806,59 @@ impl RuntimeInner {
             None
         };
 
-        let total_cache_bytes = if let Some(storage) = &storage {
-            match storage.options.cache_size {
-                Some(cache_size) => cache_size.as_usize(),
-                None => 256usize
-                    .saturating_mul(1024 * 1024)
-                    .saturating_mul(nworkers)
-                    .saturating_mul(ThreadType::LENGTH),
+        let (buffer_caches, fbuf_slab_allocators) = match &pool {
+            PoolInit::Circuit { parent, worker } => (
+                vec![parent.inner().buffer_caches[*worker].clone()],
+                vec![parent.inner().fbuf_slab_allocators[*worker].clone()],
+            ),
+            PoolInit::Standalone | PoolInit::Root { .. } => {
+                let total_cache_bytes = match pool {
+                    PoolInit::Root { cache_mib } => cache_mib.saturating_mul(1024 * 1024),
+                    PoolInit::Standalone => {
+                        if let Some(storage) = &storage {
+                            match storage.options.cache_size {
+                                Some(cache_size) => cache_size.as_usize(),
+                                None => 256usize
+                                    .saturating_mul(1024 * 1024)
+                                    .saturating_mul(nworkers)
+                                    .saturating_mul(ThreadType::LENGTH),
+                            }
+                        } else {
+                            // Dummy buffer cache.
+                            1
+                        }
+                    }
+                    PoolInit::Circuit { .. } => unreachable!(),
+                };
+
+                info!(
+                    "Setting up buffer caches: {buffer_cache_strategy:?} {buffer_cache_allocation_strategy:?} buckets={buffer_max_buckets:?} total_size={:?} MiB",
+                    total_cache_bytes / (1024 * 1024)
+                );
+                let buffer_caches = build_buffer_caches(
+                    nworkers,
+                    total_cache_bytes,
+                    buffer_cache_strategy,
+                    buffer_max_buckets,
+                    buffer_cache_allocation_strategy,
+                );
+
+                info!(
+                    "Setting up FBuf slab allocators: bytes_per_class={fbuf_slab_bytes_per_class}"
+                );
+                let fbuf_slab_allocators = (0..nworkers)
+                    .map(|_| {
+                        let allocator = Arc::new(FBufSlabs::new(fbuf_slab_bytes_per_class));
+                        enum_map! {
+                            ThreadType::Foreground => allocator.clone(),
+                            ThreadType::Background => allocator.clone(),
+                        }
+                    })
+                    .collect();
+
+                (buffer_caches, fbuf_slab_allocators)
             }
-        } else {
-            // Dummy buffer cache.
-            1
         };
-
-        info!(
-            "Setting up buffer caches: {buffer_cache_strategy:?} {buffer_cache_allocation_strategy:?} buckets={buffer_max_buckets:?} total_size={:?} MiB",
-            total_cache_bytes / (1024 * 1024)
-        );
-        let buffer_caches = build_buffer_caches(
-            nworkers,
-            total_cache_bytes,
-            buffer_cache_strategy,
-            buffer_max_buckets,
-            buffer_cache_allocation_strategy,
-        );
-
-        info!("Setting up FBuf slab allocators: bytes_per_class={fbuf_slab_bytes_per_class}");
-        let fbuf_slab_allocators = (0..nworkers)
-            .map(|_| {
-                let allocator = Arc::new(FBufSlabs::new(fbuf_slab_bytes_per_class));
-                enum_map! {
-                    ThreadType::Foreground => allocator.clone(),
-                    ThreadType::Background => allocator.clone(),
-                }
-            })
-            .collect();
 
         let (pin_cpus_fg, pin_cpus_bg) = map_pin_cpus(&config);
 
@@ -749,7 +894,24 @@ impl RuntimeInner {
             enabled
         });
 
+        let (kill_signal, pool) = match pool {
+            PoolInit::Circuit { parent, worker } => (
+                parent.inner().kill_signal.child(),
+                PoolRole::Circuit(Box::new(PooledState {
+                    parent,
+                    worker,
+                    merger_tasks: Mutex::new(0),
+                    mergers_done: std::sync::Condvar::new(),
+                    aux_join_lock: Mutex::new(()),
+                })),
+            ),
+            PoolInit::Root { .. } => (KillSignal::default(), PoolRole::Root),
+            PoolInit::Standalone => (KillSignal::default(), PoolRole::Standalone),
+        };
+
         Ok(Self {
+            pool,
+            kill_signal,
             pin_cpus_fg,
             pin_cpus_bg,
             layout: config.layout,
@@ -770,7 +932,6 @@ impl RuntimeInner {
             bloom_filter_manager,
             storage,
             store: TypedDashMap::new(),
-            kill_signal: KillSignal::default(),
             aux_threads: Mutex::new(Vec::new()),
             buffer_caches,
             fbuf_slab_allocators,
@@ -819,6 +980,9 @@ impl RuntimeInner {
     }
 
     fn memory_pressure(&self) -> MemoryPressure {
+        if let Some(pooled) = self.pooled() {
+            return pooled.parent.current_memory_pressure();
+        }
         self.memory_pressure.load(Ordering::Relaxed)
     }
 
@@ -829,6 +993,9 @@ impl RuntimeInner {
     }
 
     fn max_rss(&self) -> Option<u64> {
+        if let Some(pooled) = self.pooled() {
+            return pooled.parent.max_rss_bytes();
+        }
         self.memory_limit().limit
     }
 
@@ -950,7 +1117,7 @@ fn panic_hook(panic_info: &PanicHookInfo<'_>, previous_panic_hook: &dyn Fn(&Pani
 
     // A thread-local destructor can panic after `RUNTIME` is gone.  Panicking
     // again here would turn a panic that the caller catches into an abort.
-    let _ = RUNTIME.try_with(|runtime| {
+    let _ = try_with_runtime(|runtime| {
         if let Ok(runtime) = runtime.try_borrow()
             && let Some(runtime) = runtime.as_ref()
         {
@@ -1038,7 +1205,47 @@ impl Runtime {
     where
         F: FnOnce(Parker) + Clone + Send + 'static,
     {
-        let mut config: CircuitConfig = config.into();
+        Self::run_inner(config.into(), PoolInit::Standalone, circuit)
+    }
+
+    /// Creates the root runtime of a [`RuntimePool`], runs `worker_main` once in
+    /// each of its worker threads, and returns a handle to the runtime.
+    ///
+    /// `worker_main` is the body of a worker thread: the thread exits when it
+    /// returns.  It does not build a circuit up front, as the closure passed to
+    /// [`Runtime::run`] usually does.  Instead, it loops until the pool shuts
+    /// down, receiving requests to create, step, and remove circuits.  Its
+    /// [`Parker`] argument is the one that the runtime unparks to wake up the
+    /// thread when terminating the pool.
+    ///
+    /// Each hosted circuit has its own runtime, created with
+    /// [`Runtime::for_pool`], and shares the root runtime's worker and merger
+    /// threads, buffer caches, slab allocators, and RSS monitor.
+    ///
+    /// The number of worker threads comes from the layout in `config`.
+    /// `cache_mib` is the total buffer cache size in MiB, shared by all workers
+    /// in the pool.  It takes the place of the cache size in the storage options.
+    ///
+    /// [`RuntimePool`]: super::runtime_pool::RuntimePool
+    pub(super) fn run_pool<F>(
+        config: CircuitConfig,
+        cache_mib: usize,
+        worker_main: F,
+    ) -> Result<RuntimeHandle, DbspError>
+    where
+        F: FnOnce(Parker) + Clone + Send + 'static,
+    {
+        Self::run_inner(config, PoolInit::Root { cache_mib }, worker_main)
+    }
+
+    fn run_inner<F>(
+        mut config: CircuitConfig,
+        pool: PoolInit,
+        circuit: F,
+    ) -> Result<RuntimeHandle, DbspError>
+    where
+        F: FnOnce(Parker) + Clone + Send + 'static,
+    {
         if config.step_size == StepSize::FullSteps {
             config.dev_tweaks.splitter_chunk_size_records = Some(u64::MAX);
         }
@@ -1046,7 +1253,7 @@ impl Runtime {
         let workers = config.layout.local_workers();
         let num_merger_threads = config.num_merger_threads();
 
-        let runtime = Self(Arc::new(RuntimeInner::new(config)?));
+        let runtime = Self(Arc::new(RuntimeInner::new(config, pool)?));
 
         // Install custom panic hook.
         let previous_hook = previous_panic_hook();
@@ -1056,6 +1263,7 @@ impl Runtime {
 
         // Create a tokio runtime for async merger tasks.
         let runtime_clone = runtime.clone();
+        let merger_index = AtomicUsize::new(0);
         let tokio_merger_runtime: TokioRuntime = {
             info!("starting dbsp merger tokio runtime, workers: {num_merger_threads}",);
 
@@ -1069,6 +1277,14 @@ impl Runtime {
                 })
                 .on_thread_start(move || {
                     set_current_thread_type(ThreadType::Background);
+                    if runtime_clone.inner().is_pool_root() {
+                        let index = merger_index.fetch_add(1, Ordering::Relaxed);
+                        if let Some(core) = runtime_clone.inner().pin_cpus_bg.get(index)
+                            && !core_affinity::set_for_current(*core)
+                        {
+                            warn!("failed to pin pool merger {index} to core {}", core.id);
+                        }
+                    }
                     RUNTIME.with(|rt| *rt.borrow_mut() = Some(runtime_clone.clone()));
                 })
                 .thread_stack_size(6 * 1024 * 1024)
@@ -1200,6 +1416,96 @@ impl Runtime {
         Ok(RuntimeHandle::new(runtime, workers))
     }
 
+    pub(super) fn for_pool(
+        mut config: CircuitConfig,
+        parent: Runtime,
+        worker: usize,
+    ) -> Result<Self, DbspError> {
+        if config.step_size == StepSize::FullSteps {
+            config.dev_tweaks.splitter_chunk_size_records = Some(u64::MAX);
+        }
+        Ok(Self(Arc::new(RuntimeInner::new(
+            config,
+            PoolInit::Circuit { parent, worker },
+        )?)))
+    }
+
+    pub(super) fn belongs_to_pool(&self, pool: &Runtime) -> bool {
+        Arc::ptr_eq(&self.0, &pool.0)
+            || self
+                .inner()
+                .pooled()
+                .is_some_and(|pooled| Arc::ptr_eq(&pooled.parent.0, &pool.0))
+    }
+
+    pub(super) fn is_pooled(&self) -> bool {
+        self.inner().pooled().is_some()
+    }
+
+    pub(super) fn stop(&self) {
+        self.inner().kill_signal.raise();
+    }
+
+    pub(super) fn stop_pool(&self) {
+        if let Some(pooled) = self.inner().pooled() {
+            pooled.parent.stop();
+        } else {
+            self.stop();
+        }
+    }
+
+    pub(super) fn unpark_aux_threads(&self) {
+        self.inner().unpark_aux_threads();
+    }
+
+    pub(crate) fn track_merger(&self) -> MergerTaskGuard {
+        if let Some(pooled) = self.inner().pooled() {
+            *pooled.merger_tasks.lock().unwrap() += 1;
+            MergerTaskGuard(Some(self.clone()))
+        } else {
+            MergerTaskGuard(None)
+        }
+    }
+
+    pub(super) fn wait_for_mergers(&self) {
+        if let Some(pooled) = self.inner().pooled() {
+            let mut count = pooled.merger_tasks.lock().unwrap();
+            while *count != 0 {
+                count = pooled.mergers_done.wait(count).unwrap();
+            }
+        }
+    }
+
+    /// Completes pooled circuit cleanup synchronously: joins auxiliary threads,
+    /// waits for in-flight merger tasks to exit, and clears the local store.
+    pub(super) fn finish_pooled_cleanup(&self) {
+        self.inner().join_aux_threads();
+        self.wait_for_mergers();
+        self.local_store().clear();
+    }
+
+    pub(super) fn enter_foreground(
+        &self,
+        runtime_idle: Option<crate::profile::RuntimeIdle>,
+    ) -> ForegroundGuard {
+        let runtime = RUNTIME.replace(Some(self.clone()));
+        let worker = WORKER_INDEX.replace(0);
+        let thread_type = CURRENT_THREAD_TYPE.replace(Some(ThreadType::Foreground));
+        let cache = BUFFER_CACHE.replace(Some(self.get_buffer_cache(0, ThreadType::Foreground)));
+        let slabs = set_thread_slab_pool(Some(
+            self.get_fbuf_slab_allocator(0, ThreadType::Foreground),
+        ));
+        let runtime_idle = crate::profile::replace_runtime_idle(runtime_idle);
+        ForegroundGuard {
+            runtime,
+            worker,
+            thread_type,
+            cache,
+            slabs,
+            runtime_idle,
+        }
+    }
+
     pub fn downgrade(&self) -> WeakRuntime {
         WeakRuntime(Arc::downgrade(&self.0))
     }
@@ -1215,7 +1521,7 @@ impl Runtime {
     /// thread.  When invoked by such a thread, this method returns `None`.
     #[allow(clippy::self_named_constructors)]
     pub fn runtime() -> Option<Runtime> {
-        RUNTIME.with(|rt| rt.borrow().clone())
+        with_runtime(|rt| rt.borrow().clone())
     }
 
     /// Returns this runtime's storage backend, if storage is configured.
@@ -1343,7 +1649,7 @@ impl Runtime {
         // `aux_threads` under this lock, so a thread added here is always
         // unparked and joined.
         let mut aux_threads = self.inner().aux_threads.lock().unwrap();
-        if self.inner().kill_signal.is_raised() {
+        if self.kill_requested() {
             return Err(SchedulerError::Killed);
         }
 
@@ -1408,7 +1714,7 @@ impl Runtime {
     /// Returns `(current, max)`, reporting the amount of the buffer cache
     /// that is currently used and its maximum size, both in bytes.
     pub fn cache_occupancy(&self) -> (usize, usize) {
-        if self.0.storage.is_some() {
+        if self.0.storage.is_some() || self.0.is_pool_root() {
             let mut seen = HashSet::new();
             self.0
                 .buffer_caches
@@ -1426,7 +1732,7 @@ impl Runtime {
 
     /// Returns aggregate statistics for the `FBuf` slab pools used by storage.
     pub fn fbuf_slabs_stats(&self) -> FBufSlabsStats {
-        if self.0.storage.is_some() {
+        if self.0.storage.is_some() || self.0.is_pool_root() {
             let mut seen = HashSet::new();
             self.0
                 .fbuf_slab_allocators
@@ -1452,8 +1758,8 @@ impl Runtime {
     pub fn worker_index() -> usize {
         match current_thread_type() {
             Some(ThreadType::Foreground) => WORKER_INDEX.get(),
-            Some(ThreadType::Background) => TOKIO_WORKER_INDEX.get(),
-            None => RUNTIME.with_borrow(|runtime| match runtime {
+            Some(ThreadType::Background) => TOKIO_WORKER_INDEX.try_get().unwrap_or(0),
+            None => with_runtime(|runtime| match &*runtime.borrow() {
                 Some(runtime) => {
                     // We are running in an auxiliary thread.  Treat it like the
                     // first thread in the local runtime.
@@ -1470,9 +1776,9 @@ impl Runtime {
     /// Returns the 0-based index of the current worker within its local host.
     pub fn local_worker_offset() -> usize {
         // Find the lowest-numbered local worker.
-        let local_workers_start = RUNTIME
-            .with(|rt| Some(rt.borrow().as_ref()?.layout().local_workers().start))
-            .unwrap_or_default();
+        let local_workers_start =
+            with_runtime(|rt| Some(rt.borrow().as_ref()?.layout().local_workers().start))
+                .unwrap_or_default();
         Self::worker_index() - local_workers_start
     }
 
@@ -1489,9 +1795,7 @@ impl Runtime {
         static DEFAULT: Lazy<DevTweaks> = Lazy::new(DevTweaks::default);
         // Evicting a file that a thread-local destructor drops gets here, so
         // use the defaults if the runtime thread-local is gone.
-        RUNTIME
-            .try_with(|rt| Some(f(&rt.borrow().as_ref()?.inner().dev_tweaks)))
-            .ok()
+        try_with_runtime(|rt| Some(f(&rt.borrow().as_ref()?.inner().dev_tweaks)))
             .flatten()
             .unwrap_or_else(|| f(&DEFAULT))
     }
@@ -1501,16 +1805,15 @@ impl Runtime {
     /// Prefers `storage.bloom_false_positive_rate` when set; falls back to
     /// the deprecated `dev_tweaks.bloom_false_positive_rate`.
     pub fn bloom_false_positive_rate() -> f64 {
-        RUNTIME
-            .with(|rt| {
-                let rt = rt.borrow();
-                let inner = rt.as_ref()?.inner();
-                Some(configured_bloom_false_positive_rate(
-                    inner.storage.as_ref().map(|storage| &storage.options),
-                    &inner.dev_tweaks,
-                ))
-            })
-            .unwrap_or_else(|| Self::with_dev_tweaks(|dt| dt.bloom_false_positive_rate()))
+        with_runtime(|rt| {
+            let rt = rt.borrow();
+            let inner = rt.as_ref()?.inner();
+            Some(configured_bloom_false_positive_rate(
+                inner.storage.as_ref().map(|storage| &storage.options),
+                &inner.dev_tweaks,
+            ))
+        })
+        .unwrap_or_else(|| Self::with_dev_tweaks(|dt| dt.bloom_false_positive_rate()))
     }
 
     pub fn get_mode(&self) -> Mode {
@@ -1554,7 +1857,7 @@ impl Runtime {
     }
 
     pub fn memory_pressure() -> Option<MemoryPressure> {
-        RUNTIME.with(|rt| Some(rt.borrow().as_ref()?.inner().memory_pressure()))
+        with_runtime(|rt| Some(rt.borrow().as_ref()?.inner().memory_pressure()))
     }
 
     pub fn current_memory_pressure(&self) -> MemoryPressure {
@@ -1577,6 +1880,12 @@ impl Runtime {
     /// Kubernetes lowers a running container's limit only when its memory use,
     /// page cache included, is below the new limit.
     pub fn set_memory_limit(&self, max_rss: Option<u64>, container_limit: Option<u64>) {
+        if self.is_pooled() {
+            warn!(
+                "ignoring set_memory_limit on a pooled circuit; configure memory limits on the RuntimePool"
+            );
+            return;
+        }
         let inner = self.inner();
         let mut memory_limit = inner.memory_limit();
         memory_limit.configured = max_rss;
@@ -1588,13 +1897,16 @@ impl Runtime {
     }
 
     pub fn memory_pressure_epoch(&self) -> u64 {
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.memory_pressure_epoch();
+        }
         self.inner().memory_pressure_epoch.load(Ordering::Relaxed)
     }
 
     /// Max number of Bloom filter modules a large filter may keep now, or
     /// `None` when the `adaptive_bloom_filter` dev tweak is off.
     pub fn bloom_filter_max_modules(&self) -> Option<u32> {
-        self.inner().bloom_filter_manager.max_modules()
+        self.bloom_filter_manager().max_modules()
     }
 
     /// Bytes of the Bloom filter modules held in memory, for all filters in
@@ -1612,10 +1924,16 @@ impl Runtime {
     }
 
     pub(crate) fn bloom_filter_manager(&self) -> &BloomFilterManager {
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.bloom_filter_manager();
+        }
         &self.inner().bloom_filter_manager
     }
 
     pub(crate) fn memory_pressure_notify(&self) -> Arc<Notify> {
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.memory_pressure_notify();
+        }
         self.inner().memory_pressure_notify.clone()
     }
 
@@ -1631,7 +1949,7 @@ impl Runtime {
     /// - `Some(0)` - spill all batches to storage.
     /// - `Some(N)` - spill batches with size >= N to storage.
     pub fn min_merge_storage_bytes() -> Option<usize> {
-        RUNTIME.with(|rt| {
+        with_runtime(|rt| {
             let rt = rt.borrow();
             let inner = rt.as_ref()?.inner();
             let storage = inner.storage.as_ref()?;
@@ -1697,7 +2015,7 @@ impl Runtime {
     /// - `Some(0)` - spill every batch with content to storage; an empty batch has nothing to spill and stays in memory.
     /// - `Some(N)` - spill batches with size >= N to storage.
     pub fn min_step_storage_bytes() -> Option<usize> {
-        RUNTIME.with(|rt| {
+        with_runtime(|rt| {
             let rt = rt.borrow();
             let inner = rt.as_ref()?.inner();
             let storage = inner.storage.as_ref()?;
@@ -1768,7 +2086,7 @@ impl Runtime {
     ///
     /// If this thread is not in a [Runtime], returns 1.
     pub fn num_workers() -> usize {
-        RUNTIME.with(|rt| {
+        with_runtime(|rt| {
             rt.borrow()
                 .as_ref()
                 .map_or(1, |runtime| runtime.layout().n_workers())
@@ -1846,7 +2164,7 @@ impl Runtime {
         // Only a circuit with a `Runtime` can receive a kill signal, which is
         // OK because a kill request can only be sent via a `RuntimeHandle`
         // anyway.
-        RUNTIME.with(|runtime| {
+        with_runtime(|runtime| {
             runtime
                 .borrow()
                 .as_ref()
@@ -1855,12 +2173,64 @@ impl Runtime {
     }
 
     /// `true` if this runtime has received a kill signal.
+    ///
+    /// A pooled runtime also reports a kill sent to its pool.
     pub fn kill_requested(&self) -> bool {
         self.inner().kill_signal.is_raised()
+            || self
+                .inner()
+                .pooled()
+                .is_some_and(|pooled| pooled.parent.kill_requested())
     }
 
     pub fn cancellation_token(&self) -> CancellationToken {
         self.inner().kill_signal.token()
+    }
+
+    /// A token that is cancelled once any thread of this runtime (or its pool)
+    /// panics.
+    ///
+    /// The panic is recorded before the token is cancelled, so a waiter that
+    /// wakes on it observes the panic info.
+    pub(crate) fn panic_token(&self) -> CancellationToken {
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.panic_token();
+        }
+        self.inner().panic_signal.token()
+    }
+
+    /// Returns a receiver that becomes ready, as disconnected, once any thread
+    /// of this runtime (or its pool) has panicked.
+    pub(super) fn panic_receiver(&self) -> Receiver<()> {
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.panic_receiver();
+        }
+        self.inner().panic_signal.receiver()
+    }
+
+    pub(super) fn panicked(&self) -> bool {
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.panicked();
+        }
+        self.inner().panic_signal.is_raised()
+    }
+
+    pub(super) fn collect_panic_info(&self) -> Vec<(usize, ThreadType, WorkerPanicInfo)> {
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.collect_panic_info();
+        }
+        let mut result = Vec::new();
+        let panic_info = &self.inner().panic_info;
+        for worker in 0..panic_info.len() {
+            for thread_type in [ThreadType::Foreground, ThreadType::Background] {
+                if let Ok(guard) = panic_info[worker][thread_type].read()
+                    && let Some(info) = guard.clone()
+                {
+                    result.push((worker, thread_type, info));
+                }
+            }
+        }
+        result
     }
 
     pub fn worker_panic_info(
@@ -1868,6 +2238,9 @@ impl Runtime {
         worker: usize,
         thread_type: ThreadType,
     ) -> Option<WorkerPanicInfo> {
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.worker_panic_info(pooled.worker, thread_type);
+        }
         if let Ok(guard) = self.inner().panic_info[worker][thread_type].read() {
             guard.clone()
         } else {
@@ -1887,10 +2260,26 @@ impl Runtime {
             return;
         };
         let panic_info = WorkerPanicInfo::new(panic_info);
-        let _ = self.inner().panic_info[local_worker_offset][thread_type]
-            .write()
-            .map(|mut guard| *guard = Some(panic_info));
+        if let Some(pooled) = self.inner().pooled() {
+            // A panic in any pooled circuit fails the whole pool.  Record the
+            // first panic info before raising signals, so that a waiter woken
+            // by the signal or token finds it and teardown panics cannot
+            // overwrite it.
+            if let Ok(mut guard) =
+                pooled.parent.inner().panic_info[pooled.worker][thread_type].write()
+            {
+                guard.get_or_insert(panic_info.clone());
+            }
+            pooled.parent.inner().panic_signal.raise();
+            pooled.parent.stop();
+        }
+        if let Ok(mut guard) = self.inner().panic_info[local_worker_offset][thread_type].write() {
+            guard.get_or_insert(panic_info);
+        }
         self.inner().panic_signal.raise();
+        if self.inner().is_pool_root() {
+            self.stop();
+        }
     }
 
     /// Records the panic of a task that works for this runtime outside its
@@ -1909,10 +2298,22 @@ impl Runtime {
     /// * `payload` - the payload of the task's panic.
     pub(crate) fn report_task_panic(&self, task: &str, payload: &(dyn Any + Send)) {
         let panic_info = WorkerPanicInfo::from_task_panic(task, payload);
+        if let Some(pooled) = self.inner().pooled() {
+            if let Ok(mut guard) =
+                pooled.parent.inner().panic_info[pooled.worker][ThreadType::Background].write()
+            {
+                guard.get_or_insert(panic_info.clone());
+            }
+            pooled.parent.inner().panic_signal.raise();
+            pooled.parent.stop();
+        }
         if let Ok(mut guard) = self.inner().panic_info[0][ThreadType::Background].write() {
             guard.get_or_insert(panic_info);
         }
         self.inner().panic_signal.raise();
+        if self.inner().is_pool_root() {
+            self.stop();
+        }
     }
 
     /// Handle to the tokio merger runtime associated with this DBSP runtime.
@@ -1922,6 +2323,12 @@ impl Runtime {
     /// before dropping it; an in-flight merger task that reaches this accessor
     /// after the take observes `None` and should bail out of its work.
     pub(crate) fn tokio_merger_runtime(&self) -> Option<tokio::runtime::Handle> {
+        if self.kill_requested() {
+            return None;
+        }
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.tokio_merger_runtime();
+        }
         self.inner()
             .tokio_merger_runtime
             .lock()
@@ -2127,6 +2534,19 @@ where
     }
 }
 
+pub(crate) struct MergerTaskGuard(Option<Runtime>);
+impl Drop for MergerTaskGuard {
+    fn drop(&mut self) {
+        if let Some(runtime) = &self.0
+            && let Some(pooled) = runtime.inner().pooled()
+        {
+            let mut count = pooled.merger_tasks.lock().unwrap();
+            *count -= 1;
+            pooled.mergers_done.notify_all();
+        }
+    }
+}
+
 /// Handle returned by `Runtime::run`.
 #[derive(Debug)]
 pub struct RuntimeHandle {
@@ -2255,7 +2675,7 @@ impl RuntimeHandle {
     /// Returns a receiver that becomes ready, as disconnected, once any
     /// runtime thread has panicked.
     pub(crate) fn panic_receiver(&self) -> Receiver<()> {
-        self.runtime.inner().panic_signal.receiver()
+        self.runtime.panic_receiver()
     }
 }
 
@@ -2343,7 +2763,7 @@ impl ExactSizeIterator for WorkerLocations {}
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{Parker, Runtime, RuntimeInner};
+    use super::{Parker, PoolInit, Runtime, RuntimeInner};
     use crate::{
         Circuit, RootCircuit,
         circuit::{
@@ -2541,9 +2961,13 @@ pub(crate) mod tests {
         assert!(path.exists(), "persistent storage is not cleaned up");
     }
 
+    fn runtime_inner(config: CircuitConfig) -> RuntimeInner {
+        RuntimeInner::new(config, PoolInit::Standalone).unwrap()
+    }
+
     #[test]
     fn s3_fifo_is_the_default_buffer_cache_strategy() {
-        let inner = RuntimeInner::new(CircuitConfig::with_workers(1)).unwrap();
+        let inner = runtime_inner(CircuitConfig::with_workers(1));
         assert_eq!(
             inner.buffer_caches[0][ThreadType::Foreground].strategy(),
             BufferCacheStrategy::S3Fifo
@@ -2552,7 +2976,7 @@ pub(crate) mod tests {
 
     #[test]
     fn default_s3_fifo_cache_shares_backend_per_worker_pair() {
-        let inner = RuntimeInner::new(CircuitConfig::with_workers(2)).unwrap();
+        let inner = runtime_inner(CircuitConfig::with_workers(2));
         assert!(
             inner.buffer_caches[0][ThreadType::Foreground]
                 .shares_backend_with(&inner.buffer_caches[0][ThreadType::Background])
@@ -2569,10 +2993,9 @@ pub(crate) mod tests {
 
     #[test]
     fn lru_can_still_be_selected_explicitly() {
-        let inner = RuntimeInner::new(
+        let inner = runtime_inner(
             CircuitConfig::with_workers(1).with_buffer_cache_strategy(BufferCacheStrategy::Lru),
-        )
-        .unwrap();
+        );
         assert_eq!(
             inner.buffer_caches[0][ThreadType::Foreground].strategy(),
             BufferCacheStrategy::Lru
@@ -2595,14 +3018,11 @@ pub(crate) mod tests {
             StorageOptions::default(),
         )
         .unwrap();
-        let runtime = Runtime(Arc::new(
-            RuntimeInner::new(
-                CircuitConfig::with_workers(workers)
-                    .with_storage(Some(storage))
-                    .with_buffer_cache_strategy(BufferCacheStrategy::Lru),
-            )
-            .unwrap(),
-        ));
+        let runtime = Runtime(Arc::new(runtime_inner(
+            CircuitConfig::with_workers(workers)
+                .with_storage(Some(storage))
+                .with_buffer_cache_strategy(BufferCacheStrategy::Lru),
+        )));
 
         assert_eq!(
             runtime.cache_occupancy(),
@@ -2615,7 +3035,7 @@ pub(crate) mod tests {
         let config = CircuitConfig::with_workers(2).with_buffer_cache_allocation_strategy(
             BufferCacheAllocationStrategy::SharedPerWorkerPair,
         );
-        let inner = RuntimeInner::new(config).unwrap();
+        let inner = runtime_inner(config);
         assert!(
             inner.buffer_caches[0][ThreadType::Foreground]
                 .shares_backend_with(&inner.buffer_caches[0][ThreadType::Background])
@@ -2628,7 +3048,7 @@ pub(crate) mod tests {
 
     #[test]
     fn fbuf_slabs_are_shared_per_worker_pair() {
-        let inner = RuntimeInner::new(CircuitConfig::with_workers(2)).unwrap();
+        let inner = runtime_inner(CircuitConfig::with_workers(2));
         assert!(Arc::ptr_eq(
             &inner.fbuf_slab_allocators[0][ThreadType::Foreground],
             &inner.fbuf_slab_allocators[0][ThreadType::Background],
@@ -2646,8 +3066,7 @@ pub(crate) mod tests {
     #[test]
     fn fbuf_slabs_honor_bytes_per_class_dev_tweak() {
         let inner =
-            RuntimeInner::new(CircuitConfig::with_workers(1).with_fbuf_slab_bytes_per_class(4096))
-                .unwrap();
+            runtime_inner(CircuitConfig::with_workers(1).with_fbuf_slab_bytes_per_class(4096));
         let allocator = inner.fbuf_slab_allocators[0][ThreadType::Foreground].clone();
         let previous = set_thread_slab_pool(Some(allocator.clone()));
 
@@ -2665,7 +3084,7 @@ pub(crate) mod tests {
     fn sieve_can_share_one_global_cache_when_requested() {
         let config = CircuitConfig::with_workers(2)
             .with_buffer_cache_allocation_strategy(BufferCacheAllocationStrategy::Global);
-        let inner = RuntimeInner::new(config).unwrap();
+        let inner = runtime_inner(config);
         let global = inner.buffer_caches[0][ThreadType::Foreground].clone();
         assert!(global.shares_backend_with(&inner.buffer_caches[0][ThreadType::Background]));
         assert!(global.shares_backend_with(&inner.buffer_caches[1][ThreadType::Foreground]));
@@ -2679,7 +3098,7 @@ pub(crate) mod tests {
             .with_buffer_cache_allocation_strategy(
                 BufferCacheAllocationStrategy::SharedPerWorkerPair,
             );
-        let inner = RuntimeInner::new(config).unwrap();
+        let inner = runtime_inner(config);
         assert!(
             !inner.buffer_caches[0][ThreadType::Foreground]
                 .shares_backend_with(&inner.buffer_caches[0][ThreadType::Background])
@@ -2704,16 +3123,13 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let runtime = Runtime(Arc::new(
-            RuntimeInner::new(
-                CircuitConfig::with_workers(1)
-                    .with_storage(Some(storage))
-                    .with_buffer_cache_allocation_strategy(
-                        BufferCacheAllocationStrategy::SharedPerWorkerPair,
-                    ),
-            )
-            .unwrap(),
-        ));
+        let runtime = Runtime(Arc::new(runtime_inner(
+            CircuitConfig::with_workers(1)
+                .with_storage(Some(storage))
+                .with_buffer_cache_allocation_strategy(
+                    BufferCacheAllocationStrategy::SharedPerWorkerPair,
+                ),
+        )));
 
         runtime.get_buffer_cache(0, ThreadType::Foreground).insert(
             FileId::new(),
@@ -2738,14 +3154,11 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let runtime = Runtime(Arc::new(
-            RuntimeInner::new(
-                CircuitConfig::with_workers(2)
-                    .with_storage(Some(storage))
-                    .with_buffer_cache_allocation_strategy(BufferCacheAllocationStrategy::Global),
-            )
-            .unwrap(),
-        ));
+        let runtime = Runtime(Arc::new(runtime_inner(
+            CircuitConfig::with_workers(2)
+                .with_storage(Some(storage))
+                .with_buffer_cache_allocation_strategy(BufferCacheAllocationStrategy::Global),
+        )));
 
         runtime.get_buffer_cache(1, ThreadType::Background).insert(
             FileId::new(),
@@ -2767,9 +3180,9 @@ pub(crate) mod tests {
             StorageOptions::default(),
         )
         .unwrap();
-        let runtime = Runtime(Arc::new(
-            RuntimeInner::new(CircuitConfig::with_workers(1).with_storage(Some(storage))).unwrap(),
-        ));
+        let runtime = Runtime(Arc::new(runtime_inner(
+            CircuitConfig::with_workers(1).with_storage(Some(storage)),
+        )));
 
         let previous = set_thread_slab_pool(Some(
             runtime.get_fbuf_slab_allocator(0, ThreadType::Foreground),

@@ -83,7 +83,7 @@ use std::{
     marker::PhantomData,
     mem::{take, transmute},
     ops::{AddAssign, Deref},
-    panic::Location,
+    panic::{AssertUnwindSafe, Location, catch_unwind, resume_unwind},
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
@@ -3127,6 +3127,41 @@ impl RootCircuit {
         Self::build_with_scheduler::<F, T, DynamicScheduler>(constructor)
     }
 
+    /// Create a local single-threaded Tokio runtime shared by all pooled
+    /// circuits pinned to one foreground worker thread.
+    ///
+    /// Its park and unpark hooks read the active thread-local `RuntimeIdle`
+    /// installed by `ForegroundGuard` so each circuit's wait time is charged
+    /// to that circuit alone.
+    pub(super) fn new_shared_local_tokio_runtime() -> Result<Rc<TokioRuntime>, DbspError> {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.on_thread_park(crate::profile::park_current_runtime_idle);
+        builder.on_thread_unpark(crate::profile::unpark_current_runtime_idle);
+        builder.build().map(Rc::new).map_err(|e| {
+            DbspError::Scheduler(SchedulerError::TokioError {
+                error: e.to_string(),
+            })
+        })
+    }
+
+    /// Create a circuit that executes on an already-constructed shared local
+    /// Tokio runtime (used by pooled foreground workers) with its own
+    /// [`RuntimeIdle`] accumulator.
+    pub(super) fn build_with_tokio_runtime<F, T>(
+        tokio_runtime: Rc<TokioRuntime>,
+        runtime_idle: RuntimeIdle,
+        constructor: F,
+    ) -> Result<(CircuitHandle, T), DbspError>
+    where
+        F: FnOnce(&mut RootCircuit) -> Result<T, AnyError>,
+    {
+        Self::build_with_scheduler_and_runtime::<F, T, DynamicScheduler>(
+            tokio_runtime,
+            runtime_idle,
+            constructor,
+        )
+    }
+
     /// Create a circuit and prepare it for execution.
     ///
     /// Similar to [`build`](`Self::build`), but with a user-specified
@@ -3154,12 +3189,24 @@ impl RootCircuit {
             let mut builder = tokio::runtime::Builder::new_current_thread();
             builder.on_thread_park(move || park.park());
             builder.on_thread_unpark(move || unpark.unpark());
-            builder.build().map_err(|e| {
+            builder.build().map(Rc::new).map_err(|e| {
                 DbspError::Scheduler(SchedulerError::TokioError {
                     error: e.to_string(),
                 })
             })?
         };
+        Self::build_with_scheduler_and_runtime::<F, T, S>(tokio_runtime, runtime_idle, constructor)
+    }
+
+    fn build_with_scheduler_and_runtime<F, T, S>(
+        tokio_runtime: Rc<TokioRuntime>,
+        runtime_idle: RuntimeIdle,
+        constructor: F,
+    ) -> Result<(CircuitHandle, T), DbspError>
+    where
+        F: FnOnce(&mut RootCircuit) -> Result<T, AnyError>,
+        S: Scheduler + 'static,
+    {
 
         let mut circuit = RootCircuit::new();
         // On failure, explicitly deallocate whatever the constructor built:
@@ -7507,7 +7554,7 @@ where
 pub struct CircuitHandle {
     pub(super) circuit: RootCircuit,
     pub(super) executor: Box<dyn Executor<RootCircuit>>,
-    tokio_runtime: TokioRuntime,
+    tokio_runtime: Rc<TokioRuntime>,
 
     /// Time `tokio_runtime` spent parked, fed by its park hooks and read by the
     /// CPU profiler at step boundaries.
@@ -7533,23 +7580,40 @@ pub struct CircuitHandle {
 
 impl Drop for CircuitHandle {
     fn drop(&mut self) {
-        self.circuit
-            .log_scheduler_event(&SchedulerEvent::clock_end());
-
-        // Prevent nested panic when `drop` is invoked while panicking
-        // and `clock_end` triggers another panic due to violated invariants
-        // since the original panic interrupted normal execution.  A circuit
-        // dropped in the middle of a transaction violates them too: for
-        // example, a streaming operator can be in the middle of an evaluation.
-        if !panicking() && self.executor.is_commit_complete() {
-            self.circuit.clock_end(0)
-        }
-
+        // Catch panics from `clock_end` (or event logging) so `clear()` always
+        // runs before unwinding continues.
+        //
         // We must explicitly deallocate all nodes in the circuit to break
-        // cyclic `Rc` references between circuits and streams.  Alternatively,
-        // we could use weak references to break cycles, but we'd have to
-        // pay the cost of upgrading weak references on each access.
+        // cyclic `Rc` references between circuits and streams (`RootCircuit`
+        // -> nodes -> `Stream` -> `RootCircuit`). Alternatively, we could use
+        // weak references to break cycles, but we'd have to pay the cost of
+        // upgrading weak references on each access.
+        //
+        // Skipping `clear()` on a panic would leak the entire operator graph
+        // (traces, spines, merger state, storage handles). With runtime
+        // pooling, `runtime_pool::Entry::drop` catches panics when dropping
+        // `CircuitHandle` and keeps reusing the worker thread for other
+        // circuits, turning such a panic into a permanent leak for the rest
+        // of the process instead of tearing down a dedicated worker thread.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.circuit
+                .log_scheduler_event(&SchedulerEvent::clock_end());
+
+            // Prevent nested panic when `drop` is invoked while panicking
+            // and `clock_end` triggers another panic due to violated invariants
+            // since the original panic interrupted normal execution.  A circuit
+            // dropped in the middle of a transaction violates them too: for
+            // example, a streaming operator can be in the middle of an evaluation.
+            if !panicking() && self.executor.is_commit_complete() {
+                self.circuit.clock_end(0)
+            }
+        }));
+
         self.circuit.clear();
+
+        if let Err(payload) = result {
+            resume_unwind(payload);
+        }
     }
 }
 

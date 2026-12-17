@@ -27,7 +27,7 @@ use crate::{
         metrics::COMPACTION_STALL_TIME_NANOSECONDS,
         negative_weight_multiplier,
         operator_traits::OperatorCheckpoint,
-        runtime::{TOKIO_BUFFER_CACHE, TOKIO_WORKER_INDEX},
+        runtime::{TOKIO_BUFFER_CACHE, TOKIO_RUNTIME, TOKIO_WORKER_INDEX},
         top_level_negative_weight_fraction,
     },
     dynamic::{DynVec, Factory},
@@ -88,6 +88,7 @@ use tokio::{
     sync::{Notify, futures::OwnedNotified},
     task::yield_now,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::trace;
 mod index_set;
 mod list_merger;
@@ -127,14 +128,14 @@ pub(crate) const MIN_LEVEL0_MERGE_BATCHES: usize = 8;
 
 /// Sets the task-local variables of a merger task around `future`.
 ///
-/// The variables give the task the worker index, buffer cache, and `FBuf`
-/// slab set of the foreground worker that it works for.  The rest of a merger
-/// task's context, the DBSP runtime and the background thread type, belongs to
-/// the thread.  Only the threads of the merger runtime have it, so the
-/// returned future must run on the merger runtime.
+/// The variables give the task the DBSP runtime, worker index, buffer cache,
+/// and `FBuf` slab set of the foreground worker that it works for.  The
+/// background thread type belongs to the thread, so the returned future must
+/// run on the merger runtime.
 ///
 /// # Arguments
 ///
+/// * `runtime` - the DBSP runtime that the task works for.
 /// * `worker_index` - the foreground worker that the task works for.
 /// * `buffer_cache` - that worker's background buffer cache.
 /// * `slab_allocator` - that worker's background `FBuf` slab set.
@@ -144,6 +145,7 @@ pub(crate) const MIN_LEVEL0_MERGE_BATCHES: usize = 8;
 ///
 /// A future that runs `future` with the variables set.
 pub(crate) fn scope_tokio_merger_locals<F>(
+    runtime: Runtime,
     worker_index: usize,
     buffer_cache: Arc<BufferCache>,
     slab_allocator: Arc<FBufSlabs>,
@@ -152,9 +154,12 @@ pub(crate) fn scope_tokio_merger_locals<F>(
 where
     F: Future,
 {
-    TOKIO_WORKER_INDEX.scope(
-        worker_index,
-        TOKIO_BUFFER_CACHE.scope(buffer_cache, TOKIO_FBUF_SLABS.scope(slab_allocator, future)),
+    TOKIO_RUNTIME.scope(
+        std::cell::RefCell::new(Some(runtime)),
+        TOKIO_WORKER_INDEX.scope(
+            worker_index,
+            TOKIO_BUFFER_CACHE.scope(buffer_cache, TOKIO_FBUF_SLABS.scope(slab_allocator, future)),
+        ),
     )
 }
 
@@ -823,6 +828,8 @@ where
 /// the wait for the metric and the profile.
 struct BackpressureWait {
     notify: OwnedNotified,
+    cancel: CancellationToken,
+    panic: CancellationToken,
     name: Arc<String>,
     start: Instant,
     initial_loose: usize,
@@ -843,9 +850,16 @@ impl BackpressureWait {
         BackpressureWaitReport,
     ) {
         let notify = self.notify;
+        let cancel = self.cancel;
+        let panic = self.panic;
         let wait = async move {
             let _parked = ParkingFor::new(ParkReason::MergeBackpressure);
-            notify.await;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = panic.cancelled() => {}
+                _ = notify => {}
+            }
         };
         (
             wait,
@@ -1061,15 +1075,25 @@ where
 
         // Wait for the loose batch count to drop below the threshold.
         let _parked = ParkingFor::new(ParkReason::MergeBackpressure);
+        let cancel = self.merge_workers.runtime.cancellation_token();
+        let panic = self.merge_workers.runtime.panic_token();
         loop {
             let notify = self.no_backpressure.notified();
+            if cancel.is_cancelled() || panic.is_cancelled() || Runtime::kill_in_progress() {
+                break;
+            }
             {
                 let state = self.state.lock().unwrap();
                 if state.count_loose_batches().should_relieve_backpressure() {
                     break;
                 }
             }
-            notify.await;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = panic.cancelled() => break,
+                _ = notify => {}
+            }
         }
 
         self.record_backpressure_wait(BackpressureWaitReport {
@@ -1089,12 +1113,19 @@ where
     /// without reporting is how a wait becomes invisible.
     fn backpressure_waiter(&self) -> Option<BackpressureWait> {
         let notify = self.no_backpressure.clone().notified_owned();
+        let cancel = self.merge_workers.runtime.cancellation_token();
+        let panic = self.merge_workers.runtime.panic_token();
+        if cancel.is_cancelled() || panic.is_cancelled() || Runtime::kill_in_progress() {
+            return None;
+        }
         let state = self.state.lock().unwrap();
         let loose = state.count_loose_batches();
         loose.should_apply_backpressure().then(|| {
             let total = state.count_all_batches();
             BackpressureWait {
                 notify,
+                cancel,
+                panic,
                 name: state.name.clone(),
                 start: Instant::now(),
                 initial_loose: loose.0,
@@ -1519,7 +1550,9 @@ where
             trace!(level, "merger spawn skipped: runtime torn down");
             return;
         };
+        let task_guard = self.runtime.track_merger();
         handle.spawn(async move {
+            let _task_guard = task_guard;
             let buffer_cache = self
                 .runtime
                 .get_buffer_cache(local_worker_offset, ThreadType::Background);
@@ -1527,9 +1560,11 @@ where
                 .runtime
                 .get_fbuf_slab_allocator(local_worker_offset, ThreadType::Background);
             let memory_pressure_notify = self.runtime.memory_pressure_notify();
+            let cancellation = self.runtime.cancellation_token();
 
             // Setup task-local variables for the tokio merger runtime.
             scope_tokio_merger_locals(
+                self.runtime.clone(),
                 self.worker_index,
                 buffer_cache,
                 slab_allocator,
@@ -1539,11 +1574,15 @@ where
                     let notify = self.state.lock().unwrap().slots[level].notify.clone();
 
                     loop {
+                        if self.runtime.kill_requested() {
+                            self.no_backpressure.notify_waiters();
+                            break;
+                        }
                         let work = self.merge_step(&mut merger, merger_type, level);
 
                         {
                             let state = self.state.lock().unwrap();
-                            if state.request_exit {
+                            if state.request_exit || self.runtime.kill_requested() {
                                 self.no_backpressure.notify_waiters();
                                 break;
                             }
@@ -1553,10 +1592,14 @@ where
                         }
 
                         if !work {
-                            // No more merge work currently available -- wait for the next merges to be started
-                            // or for a global memory pressure notification.
+                            // No more merge work currently available -- wait for the next merges to be started,
+                            // a global memory pressure notification, or runtime cancellation.
                             self.idle.notify_all();
                             tokio::select! {
+                                _ = cancellation.cancelled() => {
+                                    self.no_backpressure.notify_waiters();
+                                    break;
+                                }
                                 _ = notify.notified() => {}
                                 _ = memory_pressure_notify.notified() => {}
                             }
@@ -2829,6 +2872,8 @@ mod tests {
     fn backpressure_wait() -> BackpressureWait {
         BackpressureWait {
             notify: Arc::new(Notify::new()).notified_owned(),
+            cancel: super::CancellationToken::new(),
+            panic: super::CancellationToken::new(),
             name: Arc::new("spine".into()),
             start: Instant::now(),
             initial_loose: LooseBatchCount::HIGH_THRESHOLD,
@@ -3795,5 +3840,266 @@ mod merge_threshold_test {
             .unwrap()
             .expect("the circuit did not report the spine's size");
         assert_eq!(records, 1, "only the key of epoch 3 should remain");
+    }
+}
+
+#[cfg(test)]
+mod runtime_pool_tests {
+    use super::*;
+    use crate::circuit::{CircuitConfig, CircuitStorageConfig, StorageConfig, StorageOptions};
+    use crate::{Error as DbspError, PoolConfig, RuntimeError, RuntimePool};
+
+    #[test]
+    fn merger_tasks_keep_circuit_context_across_yields() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = RuntimePool::start(
+            PoolConfig::with_threads(1)
+                .with_merger_threads(1)
+                .with_cache_mib(4),
+        )
+        .unwrap();
+        let mut circuits = Vec::new();
+        let mut paths = Vec::new();
+        for id in 0..2 {
+            let path = directory.path().join(id.to_string());
+            std::fs::create_dir(&path).unwrap();
+            let storage = CircuitStorageConfig::for_config(
+                StorageConfig {
+                    path: path.to_string_lossy().into_owned(),
+                    cache: Default::default(),
+                },
+                StorageOptions {
+                    min_spill_size: Some(feldera_types::size::ConfigSize::from_bytes(
+                        (id + 1) as u64,
+                    )),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let (circuit, _) = pool
+                .init_circuit(
+                    CircuitConfig::with_workers(1).with_storage(Some(storage)),
+                    |_| Ok(()),
+                )
+                .unwrap();
+            circuits.push(circuit);
+            paths.push(path);
+        }
+
+        for thread_type in [ThreadType::Foreground, ThreadType::Background] {
+            assert!(Arc::ptr_eq(
+                &circuits[0].runtime().get_buffer_cache(0, thread_type),
+                &circuits[1].runtime().get_buffer_cache(0, thread_type)
+            ));
+            assert!(Arc::ptr_eq(
+                &circuits[0]
+                    .runtime()
+                    .get_fbuf_slab_allocator(0, thread_type),
+                &circuits[1]
+                    .runtime()
+                    .get_fbuf_slab_allocator(0, thread_type)
+            ));
+        }
+
+        // Synchronize both tasks on every iteration so they deterministically
+        // interleave on the single shared merger thread.
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = Vec::new();
+        for (id, (circuit, path)) in circuits.iter().zip(paths).enumerate() {
+            let runtime = circuit.runtime().clone();
+            let cache = runtime.get_buffer_cache(0, ThreadType::Background);
+            let slabs = runtime.get_fbuf_slab_allocator(0, ThreadType::Background);
+            let executor = runtime.tokio_merger_runtime().unwrap();
+            let barrier = barrier.clone();
+            tasks.push(executor.spawn(scope_tokio_merger_locals(
+                runtime,
+                0,
+                cache,
+                slabs,
+                async move {
+                    for _ in 0..20 {
+                        barrier.wait().await;
+                        assert_eq!(Runtime::worker_index(), 0);
+                        assert_eq!(Runtime::num_workers(), 1);
+                        assert_eq!(
+                            Runtime::runtime().unwrap().storage_path(),
+                            Some(path.as_path())
+                        );
+                        assert_eq!(Runtime::min_merge_storage_bytes(), Some(id + 1));
+                        tokio::task::yield_now().await;
+                    }
+                },
+            )));
+        }
+
+        futures::executor::block_on(async {
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+        drop(circuits);
+        pool.shutdown().unwrap();
+    }
+
+    #[test]
+    fn merger_panic_cancels_every_circuit() {
+        let pool = RuntimePool::start(PoolConfig::with_threads(1).with_merger_threads(1)).unwrap();
+        let (mut circuit1, _) = pool
+            .init_circuit(CircuitConfig::with_workers(1), |_| Ok(()))
+            .unwrap();
+        let (mut circuit2, _) = pool
+            .init_circuit(CircuitConfig::with_workers(1), |_| Ok(()))
+            .unwrap();
+        let runtime = circuit1.runtime().clone();
+        let executor = runtime.tokio_merger_runtime().unwrap();
+        let cache = runtime.get_buffer_cache(0, ThreadType::Background);
+        let slabs = runtime.get_fbuf_slab_allocator(0, ThreadType::Background);
+        let task = executor.spawn(scope_tokio_merger_locals(runtime, 0, cache, slabs, async {
+            panic!("injected merger panic");
+        }));
+        assert!(futures::executor::block_on(task).unwrap_err().is_panic());
+        for circuit in [&mut circuit1, &mut circuit2] {
+            let result = futures::executor::block_on(circuit.transaction());
+            assert!(
+                matches!(result, Err(DbspError::Runtime(RuntimeError::WorkerPanic { .. }))),
+                "expected WorkerPanic, got {result:?}"
+            );
+        }
+        drop(circuit1);
+        drop(circuit2);
+        pool.shutdown().unwrap();
+    }
+
+    #[test]
+    fn backpressure_waits_wake_on_cancellation_and_panic() {
+        use crate::{
+            DynZWeight, ZWeight,
+            dynamic::DynData,
+            trace::{OrdKeyBatch, OrdKeyBatchFactories},
+        };
+
+        type TestBatch = OrdKeyBatch<DynData, (), DynZWeight>;
+
+        fn make_stalled_merger(runtime: Runtime) -> AsyncMerger<TestBatch> {
+            let factories = <OrdKeyBatchFactories<DynData, (), DynZWeight>>::new::<i32, (), ZWeight>();
+            let merger = AsyncMerger::<TestBatch>::new(
+                runtime,
+                0,
+                &factories,
+                Arc::new(String::from("backpressure_cancel_test")),
+                TraceRole::Integral,
+            );
+            // Insert enough loose batches directly into slot 0 without waking
+            // mergers, so backpressure will never be relieved by merging.
+            let empty = Arc::new(TestBatch::dyn_empty(&factories));
+            {
+                let mut state = merger.state.lock().unwrap();
+                for _ in 0..LooseBatchCount::HIGH_THRESHOLD {
+                    state.slots[0].loose_batches.push_back(empty.clone());
+                }
+            }
+            merger
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        // 1. Cancellation wakes both `backpressure_wait` and `BackpressureWait::split`.
+        {
+            let pool =
+                RuntimePool::start(PoolConfig::with_threads(1).with_merger_threads(1)).unwrap();
+            let (circuit, _) = pool
+                .init_circuit(CircuitConfig::with_workers(1), |_| Ok(()))
+                .unwrap();
+            let runtime = circuit.runtime().clone();
+            let merger = make_stalled_merger(runtime.clone());
+
+            let (split_wait, _) = merger
+                .backpressure_waiter()
+                .expect("backpressure should be active")
+                .split();
+
+            let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
+            let cancel_handle = std::thread::spawn(move || {
+                trigger_rx.recv().unwrap();
+                drop(circuit);
+            });
+
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    // `join!` polls both backpressure waiters into `select!`
+                    // before the trigger yields and signals teardown.
+                    let trigger = async move {
+                        tokio::task::yield_now().await;
+                        trigger_tx.send(()).unwrap();
+                    };
+                    tokio::join!(merger.backpressure_wait(), split_wait, trigger);
+                })
+                .await
+                .expect("backpressure waiters hung after runtime cancellation");
+            });
+
+            cancel_handle.join().unwrap();
+            assert!(merger.backpressure_waiter().is_none());
+            drop(merger);
+            drop(runtime);
+            pool.shutdown().unwrap();
+        }
+
+        // 2. Merger panic wakes both `backpressure_wait` and `BackpressureWait::split`.
+        {
+            let pool =
+                RuntimePool::start(PoolConfig::with_threads(1).with_merger_threads(1)).unwrap();
+            let (circuit, _) = pool
+                .init_circuit(CircuitConfig::with_workers(1), |_| Ok(()))
+                .unwrap();
+            let runtime = circuit.runtime().clone();
+            let merger = make_stalled_merger(runtime.clone());
+
+            let (split_wait, _) = merger
+                .backpressure_waiter()
+                .expect("backpressure should be active")
+                .split();
+
+            let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
+            let panic_runtime = runtime.clone();
+            let panic_handle = std::thread::spawn(move || {
+                trigger_rx.recv().unwrap();
+                let executor = panic_runtime.tokio_merger_runtime().unwrap();
+                let cache = panic_runtime.get_buffer_cache(0, ThreadType::Background);
+                let slabs = panic_runtime.get_fbuf_slab_allocator(0, ThreadType::Background);
+                let task = executor.spawn(scope_tokio_merger_locals(
+                    panic_runtime,
+                    0,
+                    cache,
+                    slabs,
+                    async {
+                        panic!("injected merger panic during backpressure wait");
+                    },
+                ));
+                let _ = futures::executor::block_on(task);
+            });
+
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let trigger = async move {
+                        tokio::task::yield_now().await;
+                        trigger_tx.send(()).unwrap();
+                    };
+                    tokio::join!(merger.backpressure_wait(), split_wait, trigger);
+                })
+                .await
+                .expect("backpressure waiters hung after merger panic");
+            });
+
+            panic_handle.join().unwrap();
+            assert!(merger.backpressure_waiter().is_none());
+            drop(merger);
+            drop(runtime);
+            drop(circuit);
+            pool.shutdown().unwrap();
+        }
     }
 }
